@@ -375,7 +375,6 @@ def test_failed_completion_callback_does_not_wedge_next_hotkey(tmp_path):
     except RuntimeError:
         pass
     assert ctl.state == "idle"
-    assert states[-1] == ("error", "Text could not be inserted.")
     records = [json.loads(line) for line in paths.log.read_text().splitlines()]
     assert any(
         r["event"] == "error" and r.get("error_category") == "unknown" for r in records
@@ -384,3 +383,27 @@ def test_failed_completion_callback_does_not_wedge_next_hotkey(tmp_path):
     ctl.enqueue_hotkey(queued.append)
     queued.pop()()
     assert ctl.state == "recording"
+
+
+def test_exception_before_clipboard_submission_preserves_sanitized_text(tmp_path):
+    ctl, _, recognizer, states, _, work, ui, pastes, copies, _ = setup_controller(
+        tmp_path
+    )
+    recognizer.text = "first\r\n\x1b[31msecond"
+
+    def fail_paste(text, **kwargs):
+        # Mirrors the runtime wrapper: insertion_api() raises before paste_text_result.
+        raise RuntimeError("clipboard owner unavailable")
+
+    ctl.paste = fail_paste
+    ctl.on_hotkey()
+    ctl.on_hotkey()
+    work.pop(0)()
+    try:
+        ui.pop(0)()  # Recovery must preserve the utterance instead of raising.
+    except RuntimeError:
+        pass
+    assert ctl.state == "idle"
+    assert pastes == []  # No second automatic paste after a possible submission.
+    assert copies == ["first second"]
+    assert states[-1] == ("copy", "first second")

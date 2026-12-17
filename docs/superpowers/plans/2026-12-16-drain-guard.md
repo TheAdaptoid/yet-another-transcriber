@@ -102,3 +102,17 @@ dictation wedges until restart. Verified against `transcriber/session.py`; claim
 Design note: recovery lives in the controller because it owns the state machine;
 `Runtime.drain` stays a last-resort swallow for non-completion callbacks. The
 pre-insertion `"transcribing"` window remains cancel-recoverable by existing design.
+
+### Task 4: Preserve recognized text on pre-clipboard failure
+
+Second reviewer feedback (thread on `transcriber/session.py`): the new recovery
+path discards `text` and shows only a generic error, so an exception before the
+clipboard write loses the utterance. Verified against `transcriber/__main__.py`
+and `transcriber/insertion.py`: the runtime paste lambda evaluates
+`insertion_api()` → `indicator.clipboard_owner()` (Tk `update_idletasks` + Win32)
+*before* `paste_text_result`'s internal guard, so that exception reaches the
+controller handler. Claim holds.
+
+- [x] RED: `tests/test_session.py::test_exception_before_clipboard_submission_preserves_sanitized_text` — paste raises before submission; watched fail with `copies == []` instead of `["first second"]`. The wedge test keeps asserting state recovery and drops the superseded generic-error display assertion.
+- [x] GREEN: except handler now mirrors the existing failure branch — reset `state = "idle"` first, log allowlisted `error` (`unknown`) plus a `fallback` outcome event, sanitize with `safe_text`, attempt one guarded copy (no second automatic paste because submission may already have happened), then show `"copy"` when copied else `"copy_failed"`. Only copy-family states carry selectable transcript text (`indicator.py`). Recovery extracted to `_recover_text` to keep complexity under the ruff C901 gate.
+- [x] Full checks: ruff, format, ty, pytest all green (147 tests).

@@ -363,10 +363,28 @@ class SessionController:
                 self.show_state(copy_state, output)
         except Exception:
             # Reset state before reporting so a failed callback cannot wedge the
-            # controller; log only allowlisted values, never exception text.
+            # controller; log only allowlisted values, never exception text. The
+            # submission may already have happened, so recover by copying the
+            # sanitized result instead of pasting it again.
             self.state = "idle"
             log_event(self.logger, self.session_id, "error", error_category="unknown")
-            self.show_state("error", "Text could not be inserted.")
+            self._recover_text(text)
+
+    def _recover_text(self, text: str | None):
+        """Copy a failed submission's result and keep it selectable."""
+        output = safe_text(text) if text else ""
+        try:
+            copy_result = self.copy(output)
+            copied = copy_result is True or copy_result == ClipboardOutcome.COPIED
+        except Exception:
+            copied = False
+        log_event(
+            self.logger,
+            self.session_id,
+            "fallback",
+            outcome="copy_succeeded" if copied else "copy_failed",
+        )
+        self.show_state("copy" if copied else "copy_failed", output)
 
     def close(self):
         """Stop recording and discard any late completion on shutdown."""
