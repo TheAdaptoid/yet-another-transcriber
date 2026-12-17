@@ -71,12 +71,11 @@ Interactive scenarios need explicit opt-in on an unlocked interactive desktop:
 uv run python scripts/windows_verification.py --confirm-interactive
 ```
 
-The clipboard roundtrip needs a disposable, empty clipboard. Clear it yourself
-before adding `--confirm-empty-clipboard`; the harness verifies it is empty
-before each test. It clears only its own Unicode test text, while holding the
-clipboard lock and only when the clipboard sequence still matches its write.
-If another process changes the clipboard, the harness leaves it untouched and
-reports the test as blocked.
+Clipboard scenarios require the explicit `--confirm-clipboard-mutation` opt-in.
+The synthetic transcript may remain on the clipboard or may be deleted by
+another application. The harness does not inspect or log clipboard contents and
+does not guarantee cleanup or preservation; its report marks clipboard residue
+as uncertain.
 
 The live end-to-end scenario also needs verified local assets and
 an available selected/default microphone. The read-only format check runs
@@ -87,14 +86,16 @@ recognizer, and pastes only into its owned field. It closes the recorder and
 removes owned temporary audio even when recognition or insertion fails:
 
 ```powershell
-uv run python scripts/windows_verification.py --confirm-interactive --confirm-empty-clipboard --confirm-microphone
+uv run python scripts/windows_verification.py --confirm-interactive --confirm-clipboard-mutation --confirm-microphone
 ```
 
 Each scenario reports pass, fail, or blocked and whether it ran live or with
 fault injection. A missing prerequisite is blocked, never passed; the report
 names what is needed to run the scenario. The harness does not stop a running
-instance, pastes outside its owned test target, or discards clipboard contents
-it does not own. It deletes only files it created under
+instance or pastes outside its owned test target. The live microphone scenario
+runs in a bounded child process assigned to a Windows Job Object; owned audio
+is cleaned only after that process and its descendants have terminated. It
+deletes only files it created under
 `%USERPROFILE%\.yat\tmp`, and reports withhold transcripts, window titles,
 clipboard contents, audio, and raw exception details. Record in the pull
 request which scenarios were live and which were fault-injected. The command

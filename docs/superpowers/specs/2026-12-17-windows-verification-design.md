@@ -23,11 +23,10 @@ is not the chosen environment; unit tests alone do not validate OS integration.
   prerequisites rather than treating them as success.
 - Do not send Enter or paste into a window other than the owned test target.
   Preserve the application's existing focus guards and VAD requirements.
-- Clipboard mutation requires an explicit empty-clipboard confirmation and a
-  verified empty clipboard before each scenario. After paste, clear only the
-  test's Unicode payload while holding the clipboard lock and only when its
-  sequence number still matches the test write. If a concurrent change occurs,
-  leave it untouched and report blocked.
+- Clipboard mutation requires an explicit opt-in. The user accepts that the
+  synthetic transcript can remain on the clipboard or be deleted. The harness
+  must not inspect or log clipboard contents, and must report that clipboard
+  residue is uncertain; it must not claim preservation or guaranteed cleanup.
 - Do not capture or log private speech, transcripts, window titles, clipboard
   contents, or audio. Use synthetic test content and delete owned temporary
   files; do not modify or delete unrelated user files.
@@ -45,15 +44,15 @@ paste after submission, and logging privacy. Tests for #28 cover post-start
 failure cleanup and source-appropriate error reporting. Preserve tests of
 normal start, capture, stop, and shutdown.
 
-The live end-to-end scenario requires explicit microphone opt-in, verified
-local assets, an available selected/default microphone format, and an
-empty-clipboard confirmation. It prompts for a five-second synthetic phrase,
+The live end-to-end scenario requires explicit microphone and clipboard opt-ins,
+verified local assets, and an available selected/default microphone format. It
+prompts for a five-second synthetic phrase,
 uses the production recorder, recognizer, VAD, target guard, and insertion
 path, and deletes only owned audio. Do not label injected-recorder cases as
 live microphone coverage.
 
 ## Delivery
 
-Ship a documented opt-in harness and its automated tests in a separate PR. Run
-the available live scenarios on this desktop, then report each #27/#28 scenario
-separately, including any blocked tests and exact prerequisites.
+Ship a documented opt-in harness and its automated tests in a separate PR.
+Do not run live scenarios during implementation; report each #27/#28 scenario
+separately, including blocked tests and exact prerequisites.

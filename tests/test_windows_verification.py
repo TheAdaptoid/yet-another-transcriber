@@ -205,20 +205,20 @@ def test_missing_or_unverifiable_assets_block_and_never_pass():
 
 def test_unsafe_clipboard_blocks_mutation_scenarios_before_touching_it():
     clipboard_writes = []
-    probes = ready_probes(clipboard_preservable=False)
+    probes = ready_probes(clipboard_opt_in=False)
 
     def execute(workspace):
         clipboard_writes.append("overwrite")
         return runner.Outcome(runner.PASS, runner.LIVE)
 
     scenario = runner.Scenario(
-        name="paste-target", requires=("clipboard_preservable",), run=execute
+        name="paste-target", requires=("clipboard_opt_in",), run=execute
     )
     results = runner.run_verification(
         [scenario], probes, runner.OwnedWorkspace(Path(".")), opt_in=True
     )
     assert results[0].status == runner.BLOCKED
-    assert results[0].reason == runner.REASON_CLIPBOARD_UNSAFE
+    assert results[0].reason == runner.REASON_CLIPBOARD_OPT_IN
     assert clipboard_writes == []
 
 
@@ -347,8 +347,116 @@ def test_bounded_worker_lifecycle_waits_for_termination_before_audio_cleanup(tmp
     assert list(tmp_path.glob("yat-verify-*")) == []
 
 
+def test_live_child_uses_job_and_reports_completed_result(monkeypatch, tmp_path):  # noqa: C901
+    events = []
+
+    class Child:
+        exitcode = 0
+        _handle = 123
+
+        def start(self):
+            events.append("start")
+
+        def join(self, timeout):
+            events.append(("join", timeout))
+
+        def is_alive(self):
+            return False
+
+        def close(self):
+            events.append("close")
+
+    class Results:
+        def get_nowait(self):
+            return (runner.PASS, runner.LIVE, runner.REASON_CLIPBOARD_RESIDUE)
+
+        def empty(self):
+            return False
+
+        def close(self):
+            pass
+
+    class Context:
+        def Queue(self):
+            return Results()
+
+        def Process(self, **kwargs):
+            return Child()
+
+    class Job:
+        def __init__(self):
+            pass
+
+        def assign(self, handle):
+            events.append(("assign", handle))
+
+        def terminate(self):
+            events.append("terminate")
+
+        def close(self):
+            events.append("job-close")
+
+    monkeypatch.setattr(runner.multiprocessing, "get_context", lambda mode: Context())
+    monkeypatch.setattr(runner, "_WindowsJob", Job)
+    result = runner._live_end_to_end(runner.OwnedWorkspace(tmp_path))
+    assert result == runner.Outcome(
+        runner.PASS, runner.LIVE, runner.REASON_CLIPBOARD_RESIDUE
+    )
+    assert events[0] == "start"
+    assert ("join", 60) in events
+    assert "terminate" not in events
+
+
+def test_unterminated_live_child_preserves_owned_audio(monkeypatch, tmp_path):  # noqa: C901
+    workspace = runner.OwnedWorkspace(tmp_path)
+    workspace.new_file(".wav")
+
+    class Child:
+        exitcode = None
+        _handle = 123
+
+        def start(self):
+            pass
+
+        def join(self, timeout):
+            pass
+
+        def is_alive(self):
+            return True
+
+        def close(self):
+            pass
+
+    class Context:
+        def Queue(self):
+            return type("Queue", (), {"close": lambda self: None})()
+
+        def Process(self, **kwargs):
+            return Child()
+
+    class Job:
+        def __init__(self):
+            pass
+
+        def assign(self, handle):
+            pass
+
+        def terminate(self):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(runner.multiprocessing, "get_context", lambda mode: Context())
+    monkeypatch.setattr(runner, "_WindowsJob", Job)
+    outcome = runner._live_end_to_end(workspace)
+    assert outcome.status == runner.BLOCKED
+    workspace.cleanup()
+    assert list(tmp_path.glob("yat-verify-*"))
+
+
 def test_results_only_use_allowed_statuses_modes_and_blocked_means_no_run():
-    probes = ready_probes(clipboard_preservable=False)
+    probes = ready_probes(clipboard_opt_in=False)
 
     def passing(workspace):
         return runner.Outcome(runner.PASS, runner.LIVE)
@@ -359,9 +467,7 @@ def test_results_only_use_allowed_statuses_modes_and_blocked_means_no_run():
     scenarios = [
         runner.Scenario(name="passing", run=passing),
         runner.Scenario(name="failing", run=failing),
-        runner.Scenario(
-            name="blocked", requires=("clipboard_preservable",), run=passing
-        ),
+        runner.Scenario(name="blocked", requires=("clipboard_opt_in",), run=passing),
     ]
     results = runner.run_verification(
         scenarios, probes, runner.OwnedWorkspace(Path(".")), opt_in=True
@@ -468,7 +574,7 @@ def test_registry_declares_injected_and_live_scenarios_with_honest_prerequisites
                 "no_running_instance",
             }
     assert "assets_verified" in scenario_named("live-end-to-end").requires
-    assert "clipboard_empty" in scenario_named("clipboard-paste-roundtrip").requires
+    assert "clipboard_opt_in" in scenario_named("clipboard-paste-roundtrip").requires
     assert "microphone_opt_in" in scenario_named("live-end-to-end").requires
     assert "microphone_ready" in scenario_named("live-end-to-end").requires
 
@@ -597,7 +703,7 @@ def test_clipboard_cleanup_is_locked_and_end_to_end_requires_explicit_mic_opt_in
     assert result.reason == runner.REASON_MICROPHONE_OPT_IN
 
 
-def test_clipboard_scenario_requires_confirmed_empty_clipboard_before_running():
+def test_clipboard_scenario_requires_explicit_mutation_opt_in():
     ran = []
     scenario = scenario_named("clipboard-paste-roundtrip")
     scenario = runner.Scenario(
@@ -609,13 +715,21 @@ def test_clipboard_scenario_requires_confirmed_empty_clipboard_before_running():
     )
     result = runner.run_verification(
         [scenario],
-        ready_probes(clipboard_empty=False),
+        ready_probes(clipboard_opt_in=False),
         runner.OwnedWorkspace(Path(".")),
         opt_in=True,
     )[0]
     assert result.status == runner.BLOCKED
-    assert result.reason == runner.REASON_CLIPBOARD_NOT_EMPTY
+    assert result.reason == runner.REASON_CLIPBOARD_OPT_IN
     assert ran == []
+
+
+def test_clipboard_residue_uncertainty_is_allowlisted_in_report():
+    result = runner._validated_result(
+        "live-end-to-end",
+        runner.Outcome(runner.PASS, runner.LIVE, runner.REASON_CLIPBOARD_RESIDUE),
+    )
+    assert result.reason == runner.REASON_CLIPBOARD_RESIDUE
 
 
 def test_matching_capture_rejects_an_unowned_foreground_window(monkeypatch):

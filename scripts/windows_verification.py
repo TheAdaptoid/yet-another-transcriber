@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import json
+import multiprocessing
 import os
 import queue
 import re
@@ -68,6 +69,8 @@ REASON_CLIPBOARD_NOT_EMPTY = (
     "clear the clipboard, then confirm --confirm-empty-clipboard"
 )
 REASON_CLIPBOARD_CHANGED = "clipboard changed during the test; it was left untouched"
+REASON_CLIPBOARD_RESIDUE = "clipboard may contain the synthetic test transcript"
+REASON_CLIPBOARD_OPT_IN = "clipboard mutation requires --confirm-clipboard-mutation"
 REASON_MICROPHONE_OPT_IN = "microphone use requires --confirm-microphone"
 REASON_MICROPHONE_UNAVAILABLE = (
     "microphone is unavailable; run 'yat doctor' and 'yat microphone list'"
@@ -87,8 +90,7 @@ PREREQUISITES: Mapping[str, str] = {
     "no_running_instance": REASON_INSTANCE_RUNNING,
     "assets_verified": REASON_ASSETS_MISSING,
     "owned_focus": REASON_FOCUS_LOST,
-    "clipboard_preservable": REASON_CLIPBOARD_UNSAFE,
-    "clipboard_empty": REASON_CLIPBOARD_NOT_EMPTY,
+    "clipboard_opt_in": REASON_CLIPBOARD_OPT_IN,
     "microphone_opt_in": REASON_MICROPHONE_OPT_IN,
     "microphone_ready": REASON_MICROPHONE_UNAVAILABLE,
     "safe_worker_lifecycle": REASON_LIFECYCLE_UNSAFE,
@@ -108,6 +110,8 @@ REASONS = frozenset(
         REASON_CLIPBOARD_UNSAFE,
         REASON_CLIPBOARD_NOT_EMPTY,
         REASON_CLIPBOARD_CHANGED,
+        REASON_CLIPBOARD_RESIDUE,
+        REASON_CLIPBOARD_OPT_IN,
         REASON_MICROPHONE_OPT_IN,
         REASON_MICROPHONE_UNAVAILABLE,
         REASON_PROBE_UNAVAILABLE,
@@ -167,6 +171,7 @@ class OwnedWorkspace:
         self.root = Path(root)
         self._owned: list[Path] = []
         self._trees: list[Path] = []
+        self.cleanup_safe = True
 
     def new_file(self, suffix: str) -> Path:
         """Create a tracked empty file under the owned root directory."""
@@ -187,6 +192,8 @@ class OwnedWorkspace:
 
     def cleanup(self) -> None:
         """Delete tracked files and trees; leave everything else untouched."""
+        if not self.cleanup_safe:
+            return
         for path in self._owned:
             try:
                 path.unlink(missing_ok=True)
@@ -1042,11 +1049,9 @@ def _live_owned_window_focus() -> Outcome:
 
 
 def _live_clipboard_paste_roundtrip() -> Outcome:
-    """Paste synthetic text into an owned field and safely clear our payload."""
+    """Paste synthetic text into an owned field; clipboard residue is uncertain."""
     import tkinter as tk
 
-    if not _clipboard_is_empty():
-        return Outcome(BLOCKED, LIVE, REASON_CLIPBOARD_NOT_EMPTY)
     root = tk.Tk()
     insertion = None
     submitted = False
@@ -1076,30 +1081,23 @@ def _live_clipboard_paste_roundtrip() -> Outcome:
             if submitted and entry.get() == SYNTHETIC_TEXT:
                 outcome = Outcome(PASS, LIVE)
     finally:
-        cleanup_ok = True
-        if insertion is not None and insertion.sequence_number is not None:
-            cleanup_ok = _clear_owned_clipboard(insertion.sequence_number)
         try:
             root.destroy()
         except tk.TclError:
             pass
-    if (
-        insertion is not None
-        and insertion.sequence_number is not None
-        and not cleanup_ok
-    ):
-        return Outcome(BLOCKED, LIVE, REASON_CLIPBOARD_CHANGED)
-    return outcome
+    return (
+        replace(outcome, reason=REASON_CLIPBOARD_RESIDUE)
+        if outcome.status == PASS
+        else outcome
+    )
 
 
-def _live_end_to_end(workspace: OwnedWorkspace) -> Outcome:  # noqa: C901
+def _live_end_to_end_worker(workspace: OwnedWorkspace) -> Outcome:  # noqa: C901
     """Record a prompted phrase, run pinned local VAD recognition, and paste."""
     import tkinter as tk
 
     from transcriber.recognizer import RecognitionError
 
-    if not _clipboard_is_empty():
-        return Outcome(BLOCKED, LIVE, REASON_CLIPBOARD_NOT_EMPTY)
     root = tk.Tk()
     recognizer = None
     controller = None
@@ -1215,7 +1213,6 @@ def _live_end_to_end(workspace: OwnedWorkspace) -> Outcome:  # noqa: C901
     except Exception:
         outcome = Outcome(FAIL, LIVE, REASON_CHECK_FAILED)
     finally:
-        cleanup = None
         try:
             if controller is not None:
                 controller.close()
@@ -1224,19 +1221,16 @@ def _live_end_to_end(workspace: OwnedWorkspace) -> Outcome:  # noqa: C901
                 if recognizer is not None:
                     recognizer.close()
             finally:
-                cleanup = (
-                    _end_to_end_clipboard_cleanup(insertion)
-                    if insertion is not None
-                    else None
-                )
                 _close_logs(logger)
                 try:
                     root.destroy()
                 except tk.TclError:
                     pass
-    if cleanup is not None:
-        return cleanup
-    return outcome
+    return (
+        replace(outcome, reason=REASON_CLIPBOARD_RESIDUE)
+        if outcome.status == PASS
+        else outcome
+    )
 
 
 def _end_to_end_completed(completion, controller, recorder, expected_text, entry):
@@ -1258,6 +1252,87 @@ def _end_to_end_clipboard_cleanup(insertion: _TestInsertion) -> Outcome | None:
     if not _clear_owned_clipboard(insertion.sequence_number):
         return Outcome(BLOCKED, LIVE, REASON_CLIPBOARD_CHANGED)
     return None
+
+
+class _WindowsJob:
+    """Own a Windows Job Object that can terminate a worker and its descendants."""
+
+    def __init__(self) -> None:
+        if os.name != "nt":
+            raise OSError("Windows Job Objects are required")
+        self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.kernel.CreateJobObjectW.restype = wintypes.HANDLE
+        self.handle = self.kernel.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def assign(self, process_handle: int) -> None:
+        self.kernel.AssignProcessToJobObject.argtypes = [
+            wintypes.HANDLE,
+            wintypes.HANDLE,
+        ]
+        if not self.kernel.AssignProcessToJobObject(self.handle, process_handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def terminate(self) -> None:
+        self.kernel.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        if not self.kernel.TerminateJobObject(self.handle, 1):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def close(self) -> None:
+        if self.handle:
+            self.kernel.CloseHandle(self.handle)
+            self.handle = None
+
+
+def _live_end_to_end_child(root: str, result_queue) -> None:
+    """Run the live scenario in an isolated child process."""
+    try:
+        result = _live_end_to_end_worker(OwnedWorkspace(Path(root)))
+        result_queue.put((result.status, result.mode, result.reason))
+    except BaseException:
+        result_queue.put((FAIL, LIVE, REASON_CHECK_FAILED))
+
+
+def _live_end_to_end(workspace: OwnedWorkspace) -> Outcome:
+    """Bound the live scenario and kill its complete process tree on timeout."""
+    context = multiprocessing.get_context("spawn")
+    results = context.Queue()
+    process = context.Process(
+        target=_live_end_to_end_child, args=(str(workspace.root), results)
+    )
+    job = _WindowsJob()
+    started = False
+    try:
+        process.start()
+        started = True
+        job.assign(cast(int, getattr(process, "_handle")))
+        process.join(60)
+        if process.is_alive():
+            job.terminate()
+            process.join(10)
+            if process.is_alive():
+                workspace.cleanup_safe = False
+                return Outcome(BLOCKED, LIVE, REASON_LIFECYCLE_UNSAFE)
+            return Outcome(FAIL, LIVE, REASON_CHECK_FAILED)
+        if process.exitcode != 0 or results.empty():
+            return Outcome(FAIL, LIVE, REASON_CHECK_FAILED)
+        status, mode, reason = results.get_nowait()
+        return Outcome(status, mode, reason)
+    except Exception:
+        if started and process.is_alive():
+            try:
+                job.terminate()
+            finally:
+                process.join(10)
+                if process.is_alive():
+                    workspace.cleanup_safe = False
+        return Outcome(BLOCKED, LIVE, REASON_LIFECYCLE_UNSAFE)
+    finally:
+        job.close()
+        if started:
+            process.close()
+        results.close()
 
 
 def _live_indicator_overlay() -> Outcome:
@@ -1306,7 +1381,7 @@ SCENARIOS: tuple[Scenario, ...] = (
     ),
     Scenario(
         name="clipboard-paste-roundtrip",
-        requires=LIVE_REQUIRES + ("clipboard_empty",),
+        requires=LIVE_REQUIRES + ("clipboard_opt_in",),
         run=lambda workspace: _live_clipboard_paste_roundtrip(),
     ),
     Scenario(
@@ -1314,7 +1389,7 @@ SCENARIOS: tuple[Scenario, ...] = (
         requires=LIVE_REQUIRES
         + (
             "assets_verified",
-            "clipboard_empty",
+            "clipboard_opt_in",
             "microphone_opt_in",
             "microphone_ready",
             "safe_worker_lifecycle",
@@ -1342,9 +1417,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Opt in to owned-window side effects on an unlocked interactive desktop.",
     )
     parser.add_argument(
-        "--confirm-empty-clipboard",
+        "--confirm-clipboard-mutation",
         action="store_true",
-        help="Confirm the clipboard is disposable and empty before clipboard tests.",
+        help="Allow clipboard mutation; the synthetic transcript may remain afterward.",
     )
     parser.add_argument(
         "--confirm-microphone",
@@ -1355,9 +1430,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     probes = build_probes()
     probes = {
         **probes,
-        "clipboard_empty": lambda: (
-            args.confirm_empty_clipboard and _clipboard_is_empty()
-        ),
+        "clipboard_opt_in": lambda: args.confirm_clipboard_mutation,
         "microphone_opt_in": lambda: args.confirm_microphone,
     }
     results = run_verification(
