@@ -43,6 +43,11 @@ paste after submission, and logging privacy. Tests for #28 cover post-start
 failure cleanup and source-appropriate error reporting. Preserve tests of
 normal start, capture, stop, and shutdown.
 
+Until a safe, controllable live microphone/VAD/recognizer flow and atomic
+preservation of arbitrary clipboard formats exist, report live end-to-end and
+clipboard mutation as blocked. Do not label injected-recorder cases as live
+microphone coverage.
+
 ## Delivery
 
 Ship a documented opt-in harness and its automated tests in a separate PR. Run

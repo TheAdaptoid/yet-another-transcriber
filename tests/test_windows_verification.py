@@ -25,7 +25,12 @@ INJECTED_SCENARIO_NAMES = frozenset(
     }
 )
 LIVE_SCENARIO_NAMES = frozenset(
-    {"owned-window-focus", "clipboard-paste-roundtrip", "indicator-overlay"}
+    {
+        "owned-window-focus",
+        "clipboard-paste-roundtrip",
+        "indicator-overlay",
+        "live-end-to-end",
+    }
 )
 LIVE_SEAM_NAMES = (
     "_live_owned_window_focus",
@@ -442,7 +447,7 @@ def test_cli_opt_in_runs_ready_scenarios_and_reports_failures(
 
 def test_registry_declares_injected_and_live_scenarios_with_honest_prerequisites():
     names = {scenario.name for scenario in runner.SCENARIOS}
-    assert len(runner.SCENARIOS) == 9
+    assert len(runner.SCENARIOS) == 10
     assert names == INJECTED_SCENARIO_NAMES | LIVE_SCENARIO_NAMES
     for scenario in runner.SCENARIOS:
         assert callable(scenario.run)
@@ -498,7 +503,7 @@ def test_live_registry_scenarios_block_before_any_seam_runs(monkeypatch):
     for name in LIVE_SEAM_NAMES:
         monkeypatch.setattr(runner, name, recording)
     scenarios = live_scenarios()
-    assert len(scenarios) == 3
+    assert len(scenarios) == 4
     workspace = runner.OwnedWorkspace(Path("."))
 
     locked = runner.run_verification(
@@ -522,6 +527,36 @@ def test_live_registry_scenarios_block_before_any_seam_runs(monkeypatch):
     assert {result.status for result in broken} == {runner.BLOCKED}
     assert {result.reason for result in broken} == {runner.REASON_PROBE_UNAVAILABLE}
     assert calls == []
+
+
+def test_live_clipboard_and_end_to_end_are_explicitly_blocked():
+    assert runner._live_clipboard_paste_roundtrip().status == runner.BLOCKED
+    live = scenario_named("live-end-to-end")
+    result = runner.run_verification(
+        [live], ready_probes(), runner.OwnedWorkspace(Path(".")), opt_in=True
+    )[0]
+    assert result.status == runner.BLOCKED
+    assert result.mode == runner.NONE
+
+
+def test_matching_capture_rejects_an_unowned_foreground_window(monkeypatch):
+    target = runner.TargetSnapshot(hwnd=200, runtime_id=(1, 2))
+    monkeypatch.setattr(
+        runner,
+        "capture_target_result",
+        lambda: runner.TargetResult(runner.TargetOutcome.MATCH, target),
+    )
+    assert runner._matching_capture(100, attempts=1) is None
+
+
+def test_matching_capture_requires_owned_focused_window(monkeypatch):
+    target = runner.TargetSnapshot(hwnd=100, runtime_id=(1, 2))
+    monkeypatch.setattr(
+        runner,
+        "capture_target_result",
+        lambda: runner.TargetResult(runner.TargetOutcome.MATCH, target),
+    )
+    assert runner._matching_capture(100, attempts=1, focused_hwnd=lambda: 200) is None
 
 
 def test_live_scenario_reports_seam_outcomes_and_withheld_failures(monkeypatch):

@@ -24,8 +24,6 @@ from transcriber.indicator import Indicator
 from transcriber.insertion import (
     ClipboardOutcome,
     PasteOutcome,
-    WindowsInsertion,
-    paste_text_result,
 )
 from transcriber.session import SessionController
 from transcriber.targets import (
@@ -61,6 +59,10 @@ REASON_PROBE_UNAVAILABLE = "prerequisite check is unavailable"
 REASON_SCENARIO_ERROR = "scenario raised an unexpected error; details withheld"
 REASON_INVALID_RESULT = "scenario produced an invalid result"
 REASON_CHECK_FAILED = "scenario invariant check failed; details withheld"
+REASON_E2E_UNAVAILABLE = (
+    "live end-to-end is unavailable: safe microphone/VAD/recognizer orchestration "
+    "and atomic clipboard restoration are not implemented"
+)
 
 # Synthetic payloads prove the flows without ever carrying private content.
 SYNTHETIC_TEXT = "synthetic verification phrase"
@@ -91,6 +93,7 @@ REASONS = frozenset(
         REASON_SCENARIO_ERROR,
         REASON_INVALID_RESULT,
         REASON_CHECK_FAILED,
+        REASON_E2E_UNAVAILABLE,
     }
 )
 
@@ -748,11 +751,18 @@ def _snapshot_clipboard_text() -> str | None:
         return None
 
 
-def _matching_capture(attempts: int = 10) -> TargetResult | None:
-    """Capture the owned window, retrying briefly until it matches."""
+def _matching_capture(
+    owner_hwnd: int, attempts: int = 10, focused_hwnd: Callable[[], int] | None = None
+) -> TargetResult | None:
+    """Capture only the owned top-level window and its focused child."""
     for _ in range(attempts):
         captured = capture_target_result()
-        if captured.outcome == TargetOutcome.MATCH and captured.target is not None:
+        if (
+            captured.outcome == TargetOutcome.MATCH
+            and captured.target is not None
+            and captured.target.hwnd == owner_hwnd
+            and (focused_hwnd is None or focused_hwnd() == owner_hwnd)
+        ):
             return captured
         time.sleep(0.05)
     return None
@@ -769,9 +779,30 @@ def _stable_focus(target: TargetSnapshot, checks: int = 3) -> bool:
     return True
 
 
-def _focus_still_matches(target: TargetSnapshot | None) -> bool:
-    """Report whether the owned window still holds focus."""
-    return target is not None and check_focus(target) == TargetOutcome.MATCH
+def _focus_still_matches(
+    target: TargetSnapshot | None,
+    owner_hwnd: int | None = None,
+    focused_hwnd: Callable[[], int] | None = None,
+) -> bool:
+    """Require the captured window and live focused child to remain owned."""
+    return (
+        target is not None
+        and (owner_hwnd is None or target.hwnd == owner_hwnd)
+        and check_focus(target) == TargetOutcome.MATCH
+        and (focused_hwnd is None or focused_hwnd() == owner_hwnd)
+    )
+
+
+def _focused_window(root) -> int:
+    """Return the Tk root owning the current keyboard focus, or zero."""
+    try:
+        user32 = ctypes.windll.user32
+        focus = int(user32.GetFocus() or 0)
+        if not focus:
+            return 0
+        return int(user32.GetAncestor(focus, 2) or focus)
+    except Exception:
+        return 0
 
 
 def _live_owned_window_focus() -> Outcome:
@@ -786,10 +817,17 @@ def _live_owned_window_focus() -> Outcome:
         entry.focus_force()
         entry.focus_set()
         root.update()
-        captured = capture_target_result()
-        if captured.outcome != TargetOutcome.MATCH or captured.target is None:
+        owner = int(root.winfo_id())
+
+        def focused() -> int:
+            return _focused_window(root)
+
+        captured = _matching_capture(owner, focused_hwnd=focused)
+        if captured is None or captured.target is None:
             return Outcome(BLOCKED, LIVE, REASON_FOCUS_LOST)
-        if not _stable_focus(captured.target):
+        if not _stable_focus(captured.target) or not _focus_still_matches(
+            captured.target, owner, focused
+        ):
             return Outcome(FAIL, LIVE, REASON_CHECK_FAILED)
         return Outcome(PASS, LIVE)
     finally:
@@ -800,46 +838,8 @@ def _live_owned_window_focus() -> Outcome:
 
 
 def _live_clipboard_paste_roundtrip() -> Outcome:
-    """Prove a guarded paste round-trips through the owned entry safely."""
-    import tkinter as tk
-
-    before = _snapshot_clipboard_text()
-    if before is None:
-        return Outcome(BLOCKED, LIVE, REASON_CLIPBOARD_UNSAFE)
-    root = tk.Tk()
-    try:
-        entry = tk.Entry(root)
-        entry.pack()
-        root.update()
-        entry.focus_force()
-        entry.focus_set()
-        root.update()
-        captured = _matching_capture()
-        if captured is None or captured.target is None:
-            return Outcome(BLOCKED, LIVE, REASON_FOCUS_LOST)
-        api = WindowsInsertion(owner=root.winfo_id())
-        result = paste_text_result(
-            SYNTHETIC_TEXT,
-            guard=lambda: _focus_still_matches(captured.target),
-            api=api,
-        )
-        if result != PasteOutcome.INPUT_SUBMITTED:
-            return Outcome(FAIL, LIVE, REASON_CHECK_FAILED)
-        time.sleep(0.2)
-        root.update()
-        if entry.get() != SYNTHETIC_TEXT:
-            return Outcome(FAIL, LIVE, REASON_CHECK_FAILED)
-        # Restore only while the clipboard still holds our synthetic text;
-        # a concurrent user change must never be overwritten.
-        if _snapshot_clipboard_text() != SYNTHETIC_TEXT:
-            return Outcome(BLOCKED, LIVE, REASON_CLIPBOARD_UNSAFE)
-        api.set_clipboard(before)
-        return Outcome(PASS, LIVE)
-    finally:
-        try:
-            root.destroy()
-        except tk.TclError:
-            pass
+    """Fail closed until clipboard formats can be restored atomically."""
+    return Outcome(BLOCKED, LIVE, REASON_CLIPBOARD_UNSAFE)
 
 
 def _live_indicator_overlay() -> Outcome:
@@ -889,6 +889,11 @@ SCENARIOS: tuple[Scenario, ...] = (
         name="clipboard-paste-roundtrip",
         requires=LIVE_REQUIRES,
         run=lambda workspace: _live_clipboard_paste_roundtrip(),
+    ),
+    Scenario(
+        name="live-end-to-end",
+        requires=LIVE_REQUIRES,
+        run=lambda workspace: Outcome(BLOCKED, LIVE, REASON_E2E_UNAVAILABLE),
     ),
     Scenario(
         name="indicator-overlay",
