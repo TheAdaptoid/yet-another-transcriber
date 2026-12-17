@@ -1,5 +1,6 @@
 """Regression tests for the opt-in Windows verification harness."""
 
+import ctypes
 import importlib.util
 import json
 import sys
@@ -370,7 +371,7 @@ def test_live_child_uses_job_and_reports_completed_result(monkeypatch, tmp_path)
             events.append("close")
 
     class Results:
-        def get_nowait(self):
+        def get(self, timeout):
             return (runner.PASS, runner.LIVE, runner.REASON_CLIPBOARD_RESIDUE)
 
         def empty(self):
@@ -437,6 +438,126 @@ def test_live_child_waits_for_parent_assignment_before_worker(monkeypatch, tmp_p
     results = type("Results", (), {"put": lambda self, value: started.append("put")})()
     runner._live_end_to_end_child(str(tmp_path), results, Gate())
     assert started == ["wait", "worker", "put"]
+
+
+def test_windows_job_wait_empty_queries_active_process_count(monkeypatch):
+    class Kernel:
+        def QueryInformationJobObject(self, handle, info_class, buffer, size, returned):
+            assert handle == 7
+            assert info_class == 1
+            assert size == ctypes.sizeof(buffer._obj)
+            buffer._obj.ActiveProcesses = 0
+            return 1
+
+    monkeypatch.setattr(runner.os, "name", "nt")
+    monkeypatch.setattr(
+        runner.ctypes, "WinDLL", lambda *args, **kwargs: Kernel(), raising=False
+    )
+    job = runner._WindowsJob.__new__(runner._WindowsJob)
+    job.kernel = Kernel()
+    job.handle = 7
+    assert job.wait_empty(0.1)
+
+
+def test_windows_job_wait_empty_times_out_while_processes_remain(monkeypatch):
+    class Kernel:
+        def QueryInformationJobObject(self, handle, info_class, buffer, size, returned):
+            buffer._obj.ActiveProcesses = 1
+            return 1
+
+    job = runner._WindowsJob.__new__(runner._WindowsJob)
+    job.kernel = Kernel()
+    job.handle = 7
+    assert not job.wait_empty(0)
+
+
+def test_windows_job_wait_empty_observes_process_count_transition():
+    class Kernel:
+        calls = 0
+
+        def QueryInformationJobObject(self, handle, info_class, buffer, size, returned):
+            self.calls += 1
+            buffer._obj.ActiveProcesses = 1 if self.calls == 1 else 0
+            return 1
+
+    kernel = Kernel()
+    job = runner._WindowsJob.__new__(runner._WindowsJob)
+    job.kernel = kernel
+    job.handle = 7
+    assert job.wait_empty(0.1)
+    assert kernel.calls == 2
+
+
+def test_windows_job_wait_empty_raises_on_query_error():
+    class Kernel:
+        def QueryInformationJobObject(self, *args):
+            return 0
+
+    job = runner._WindowsJob.__new__(runner._WindowsJob)
+    job.kernel = Kernel()
+    job.handle = 7
+    with pytest.raises(OSError):
+        job.wait_empty(0)
+
+
+def test_live_child_assignment_failure_never_releases_worker(  # noqa: C901
+    monkeypatch, tmp_path
+):
+    events = []
+
+    class Child:
+        _handle = 123
+        exitcode = -1
+        alive = True
+
+        def start(self):
+            events.append("start")
+
+        def terminate(self):
+            events.append("terminate")
+            self.alive = False
+
+        def join(self, timeout):
+            events.append(("join", timeout))
+
+        def is_alive(self):
+            return self.alive
+
+        def close(self):
+            pass
+
+    class Gate:
+        def set(self):
+            events.append("release")
+
+    class Job:
+        def assign(self, handle):
+            raise OSError("assignment rejected")
+
+        def wait_empty(self, timeout):
+            events.append(("wait-empty", timeout))
+            return True
+
+        def close(self):
+            pass
+
+    class Context:
+        def Queue(self):
+            return type("Results", (), {"close": lambda self: None})()
+
+        def Event(self):
+            return Gate()
+
+        def Process(self, **kwargs):
+            return Child()
+
+    monkeypatch.setattr(runner.multiprocessing, "get_context", lambda mode: Context())
+    monkeypatch.setattr(runner, "_WindowsJob", Job)
+    outcome = runner._live_end_to_end(runner.OwnedWorkspace(tmp_path))
+    assert outcome.status == runner.FAIL
+    assert "start" in events and "terminate" in events
+    assert "release" not in events
+    assert ("join", 10) in events
 
 
 def test_claim_clipboard_allows_nonempty_clipboard_after_consent():

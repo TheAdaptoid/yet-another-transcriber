@@ -1279,6 +1279,14 @@ class _WindowsJob:
         self.kernel.AssignProcessToJobObject.restype = wintypes.BOOL
         self.kernel.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
         self.kernel.TerminateJobObject.restype = wintypes.BOOL
+        self.kernel.QueryInformationJobObject.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        self.kernel.QueryInformationJobObject.restype = wintypes.BOOL
         self.kernel.SetInformationJobObject.argtypes = [
             wintypes.HANDLE,
             ctypes.c_int,
@@ -1343,9 +1351,35 @@ class _WindowsJob:
             raise ctypes.WinError(ctypes.get_last_error())
 
     def wait_empty(self, timeout: float) -> bool:
-        self.kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-        self.kernel.WaitForSingleObject.restype = wintypes.DWORD
-        return self.kernel.WaitForSingleObject(self.handle, int(timeout * 1000)) == 0
+        class BasicAccounting(ctypes.Structure):
+            _fields_ = [
+                ("TotalUserTime", ctypes.c_longlong),
+                ("TotalKernelTime", ctypes.c_longlong),
+                ("ThisPeriodTotalUserTime", ctypes.c_longlong),
+                ("ThisPeriodTotalKernelTime", ctypes.c_longlong),
+                ("TotalPageFaults", wintypes.DWORD),
+                ("TotalProcesses", wintypes.DWORD),
+                ("ActiveProcesses", wintypes.DWORD),
+                ("TotalTerminatedProcesses", wintypes.DWORD),
+            ]
+
+        deadline = time.monotonic() + max(0, timeout)
+        while True:
+            accounting = BasicAccounting()
+            if not self.kernel.QueryInformationJobObject(
+                self.handle,
+                1,  # JobObjectBasicAccountingInformation
+                ctypes.byref(accounting),
+                ctypes.sizeof(accounting),
+                None,
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if accounting.ActiveProcesses == 0:
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.01, remaining))
 
     def close(self) -> None:
         if self.handle:
@@ -1392,9 +1426,12 @@ def _live_end_to_end(workspace: OwnedWorkspace) -> Outcome:  # noqa: C901
         if not job.wait_empty(10):
             workspace.cleanup_safe = False
             return Outcome(BLOCKED, LIVE, REASON_LIFECYCLE_UNSAFE)
-        if process.exitcode != 0 or results.empty():
+        if process.exitcode != 0:
             return Outcome(FAIL, LIVE, REASON_CLIPBOARD_FAILURE)
-        status, mode, reason = results.get_nowait()
+        try:
+            status, mode, reason = results.get(timeout=1)
+        except queue.Empty:
+            return Outcome(FAIL, LIVE, REASON_CLIPBOARD_FAILURE)
         if status == PASS:
             return Outcome(status, mode, REASON_CLIPBOARD_RESIDUE)
         return Outcome(status, mode, REASON_CLIPBOARD_FAILURE)
