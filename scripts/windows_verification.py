@@ -7,15 +7,34 @@ import ctypes
 import json
 import os
 import re
+import shutil
+import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
 from transcriber import service
-from transcriber.__main__ import check_assets
-from transcriber.config import Paths
+from transcriber.__main__ import Runtime, check_assets
+from transcriber.config import MODEL_NAME, Paths
+from transcriber.diagnostics import make_logger
+from transcriber.indicator import Indicator
+from transcriber.insertion import (
+    ClipboardOutcome,
+    PasteOutcome,
+    WindowsInsertion,
+    paste_text_result,
+)
+from transcriber.session import SessionController
+from transcriber.targets import (
+    TargetOutcome,
+    TargetResult,
+    TargetSnapshot,
+    capture_target_result,
+    check_focus,
+)
 
 PASS = "pass"
 FAIL = "fail"
@@ -41,6 +60,12 @@ REASON_CLIPBOARD_UNSAFE = "clipboard contents cannot be preserved safely"
 REASON_PROBE_UNAVAILABLE = "prerequisite check is unavailable"
 REASON_SCENARIO_ERROR = "scenario raised an unexpected error; details withheld"
 REASON_INVALID_RESULT = "scenario produced an invalid result"
+REASON_CHECK_FAILED = "scenario invariant check failed; details withheld"
+
+# Synthetic payloads prove the flows without ever carrying private content.
+SYNTHETIC_TEXT = "synthetic verification phrase"
+FAKE_SECRET = "fake-secret transcript words"
+LIVE_REQUIRES = ("interactive_desktop", "no_running_instance")
 
 PREREQUISITES: Mapping[str, str] = {
     "interactive_desktop": REASON_DESKTOP_UNAVAILABLE,
@@ -65,6 +90,7 @@ REASONS = frozenset(
         REASON_PROBE_UNAVAILABLE,
         REASON_SCENARIO_ERROR,
         REASON_INVALID_RESULT,
+        REASON_CHECK_FAILED,
     }
 )
 
@@ -116,6 +142,7 @@ class OwnedWorkspace:
         """Track owned files under one directory."""
         self.root = Path(root)
         self._owned: list[Path] = []
+        self._trees: list[Path] = []
 
     def new_file(self, suffix: str) -> Path:
         """Create a tracked empty file under the owned root directory."""
@@ -127,14 +154,27 @@ class OwnedWorkspace:
         self._owned.append(path)
         return path
 
+    def new_tree(self) -> Path:
+        """Create a tracked directory for owned scratch data."""
+        path = self.root / f"{self.PREFIX}{uuid.uuid4().hex[:12]}"
+        path.mkdir(parents=True, exist_ok=False)
+        self._trees.append(path)
+        return path
+
     def cleanup(self) -> None:
-        """Delete tracked files; leave every unowned file untouched."""
+        """Delete tracked files and trees; leave everything else untouched."""
         for path in self._owned:
             try:
                 path.unlink(missing_ok=True)
             except OSError:
                 continue
+        for tree in self._trees:
+            try:
+                shutil.rmtree(tree)
+            except OSError:
+                continue
         self._owned.clear()
+        self._trees.clear()
 
 
 def _known_reason(reason: object) -> str:
@@ -302,8 +342,560 @@ def default_workspace_root() -> Path:
     return Paths.for_home(Path(home)).tmp
 
 
-# Scenario implementations are added by the Windows scenario task.
-SCENARIOS: tuple[Scenario, ...] = ()
+def _injected(hold):
+    """Self-check one injected scenario and classify its result honestly."""
+    try:
+        checked = bool(hold())
+    except Exception:
+        return Outcome(FAIL, INJECTED, REASON_CHECK_FAILED)
+    if checked:
+        return Outcome(PASS, INJECTED)
+    return Outcome(FAIL, INJECTED, REASON_CHECK_FAILED)
+
+
+class _RecordingLogger:
+    """Collect allowlisted events in memory instead of writing a log file."""
+
+    def __init__(self) -> None:
+        """Start with an empty event list."""
+        self.events: list[dict] = []
+
+    def info(self, message: str) -> None:
+        """Record one serialized diagnostic line when it parses cleanly."""
+        record = json.loads(message)
+        if isinstance(record, dict):
+            self.events.append(record)
+
+
+class _FaultLogger(_RecordingLogger):
+    """Record events until one carries a marked outcome, then raise."""
+
+    def __init__(self, marker: str) -> None:
+        """Store the serialized value that triggers the injected fault."""
+        super().__init__()
+        self._marker = f'"{marker}"'
+
+    def info(self, message: str) -> None:
+        """Raise once an event carries the marker; record all others."""
+        if self._marker in message:
+            raise RuntimeError("injected logging fault")
+        super().info(message)
+
+
+class _CountingRecorder:
+    """Fake microphone that counts lifecycle calls without hardware."""
+
+    def __init__(self, start_raises=False, close_raises=False):
+        """Optionally fail at start or close to exercise cleanup origins."""
+        self.starts = 0
+        self.closes = 0
+        self._start_raises = start_raises
+        self._close_raises = close_raises
+
+    def start(self):
+        """Count one recording start; optionally raise instead."""
+        if self._start_raises:
+            raise RuntimeError("injected microphone fault")
+        self.starts += 1
+
+    def stop(self):
+        """Return fixed-size fake samples so audio metrics stay numeric."""
+        return SimpleNamespace(size=16000)
+
+    def close(self):
+        """Count cleanup; optionally raise to exercise failure logging."""
+        self.closes += 1
+        if self._close_raises:
+            raise RuntimeError("injected recorder fault")
+
+
+class _FakeRecognizer:
+    """Return canned transcript text without running speech recognition."""
+
+    def __init__(self, text=SYNTHETIC_TEXT):
+        """Store the canned result returned for every transcription."""
+        self._text = text
+
+    def transcribe(self, samples, paths, session_id, cancellation):
+        """Return the canned transcript immediately."""
+        return self._text
+
+
+def _submitted_paste(text, **kwargs):
+    """Pretend a guarded submission succeeded without touching hardware."""
+    return PasteOutcome.INPUT_SUBMITTED
+
+
+def _owned_paths(tree: Path) -> Paths:
+    """Build real app paths that live inside one owned directory."""
+    return Paths(
+        root=tree,
+        model=tree / "models" / MODEL_NAME,
+        vad_model=tree / "vad.bin",
+        cli=tree / "whisper-cli.exe",
+        tmp=tree / "tmp",
+        log=tree / "logs" / "app.jsonl",
+    )
+
+
+def _close_logs(logger) -> None:
+    """Release owned log handles so cleanup can delete the tree."""
+    for handler in list(logger.handlers):
+        logger.removeHandler(handler)
+        handler.close()
+
+
+def _error_categories(events: list[dict]) -> list[str]:
+    """Collect logged error categories in the order they were written."""
+    return [
+        item.get("error_category", "")
+        for item in events
+        if item.get("event") == "error"
+    ]
+
+
+def _log_records(text: str) -> list[dict]:
+    """Parse written log lines, skipping anything that is not JSON."""
+    records = []
+    for line in text.splitlines():
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(record, dict):
+            records.append(record)
+    return records
+
+
+def _happy_flow(paths, logger, *, paste, copy, text):
+    """Drive one recording through the controller to a finished insertion."""
+    seen = {"states": []}
+    snapshot = TargetSnapshot(hwnd=1, runtime_id=(9, 9))
+    controller = SessionController(
+        paths=paths,
+        logger=logger,
+        recorder=_CountingRecorder(),
+        recognizer=_FakeRecognizer(text),
+        show_state=lambda state, shown=None: seen["states"].append((state, shown)),
+        schedule=lambda seconds, fn: None,
+        worker=lambda job: job(),
+        post=lambda fn: fn(),
+        capture=lambda: TargetResult(TargetOutcome.MATCH, snapshot),
+        focused=lambda target: TargetOutcome.MATCH,
+        paste=paste,
+        copy=copy,
+    )
+    controller.on_hotkey()  # start recording
+    controller.on_hotkey()  # stop and complete the insertion
+    return seen
+
+
+def _run_drain_recovery(workspace) -> Outcome:
+    """Log a failing queued callback and confirm draining reschedules itself."""
+
+    def check():
+        tree = workspace.new_tree()
+        paths = _owned_paths(tree)
+        loop_calls = []
+        app = Runtime(
+            paths=paths,
+            indicator=SimpleNamespace(
+                show=lambda state, text=None: None,
+                clipboard_owner=lambda: 0,
+                close=lambda: None,
+            ),
+            listener=SimpleNamespace(start=lambda fn: None, stop=lambda: None),
+            loop=SimpleNamespace(after=lambda ms, fn: loop_calls.append((ms, fn))),
+            assets_ok=lambda owned: True,
+            recorder=_CountingRecorder(),
+        )
+        if not app.start():
+            return False
+        try:
+
+            def explode():
+                raise RuntimeError("injected queue fault")
+
+            app.queue.put(explode)
+            app.drain()
+            records = _log_records(paths.log.read_text(encoding="utf-8"))
+            logged = any(
+                record.get("session_id") == "drain"
+                and record.get("event") == "error"
+                and record.get("error_category") == "unknown"
+                for record in records
+            )
+            # Drain must always reschedule itself on the loop after handling.
+            rescheduled = loop_calls[-1] == (50, app.drain)
+            return logged and rescheduled
+        finally:
+            _close_logs(app.logger)
+
+    return _injected(check)
+
+
+def _run_recovered_text_copyable(workspace) -> Outcome:
+    """Keep the result of a failed paste copyable instead of lost."""
+
+    def check():
+        tree = workspace.new_tree()
+        paths = _owned_paths(tree)
+        copies = []
+
+        def explode(text, **kwargs):
+            raise RuntimeError("injected paste fault")
+
+        def capture_copy(shown):
+            copies.append(shown)
+            return ClipboardOutcome.COPIED
+
+        seen = _happy_flow(
+            paths,
+            _RecordingLogger(),
+            paste=explode,
+            copy=capture_copy,
+            text=SYNTHETIC_TEXT,
+        )
+        # Slice access keeps an empty history failing the check safely.
+        return copies[-1:] == [SYNTHETIC_TEXT] and seen["states"][-1:] == [
+            ("copy", SYNTHETIC_TEXT)
+        ]
+
+    return _injected(check)
+
+
+def _run_no_duplicate_after_submit(workspace) -> Outcome:
+    """Never offer a duplicate paste when reporting fails after submission."""
+
+    def check():
+        tree = workspace.new_tree()
+        paths = _owned_paths(tree)
+        copies = []
+
+        def capture_copy(shown):
+            copies.append(shown)
+            return ClipboardOutcome.COPIED
+
+        seen = _happy_flow(
+            paths,
+            _FaultLogger("input_submitted"),
+            paste=_submitted_paste,
+            copy=capture_copy,
+            text=SYNTHETIC_TEXT,
+        )
+        return copies == [] and seen["states"][-1:] == [("idle", None)]
+
+    return _injected(check)
+
+
+def _run_logging_privacy(workspace) -> Outcome:
+    """Diagnostic logs record metrics but never transcript text."""
+
+    def check():
+        tree = workspace.new_tree()
+        paths = _owned_paths(tree)
+        logger = make_logger(paths.log)
+        try:
+            copies = []
+
+            def capture_copy(shown):
+                copies.append(shown)
+                return ClipboardOutcome.COPIED
+
+            _happy_flow(
+                paths,
+                logger,
+                paste=_submitted_paste,
+                copy=capture_copy,
+                text=FAKE_SECRET,
+            )
+            content = paths.log.read_text(encoding="utf-8")
+            return (
+                FAKE_SECRET not in content
+                and '"event": "result"' in content
+                and copies == []
+            )
+        finally:
+            _close_logs(logger)
+
+    return _injected(check)
+
+
+def _run_start_failure_cleanup_origin(workspace) -> Outcome:
+    """Close the opened microphone exactly once when a UI-stage fault hits."""
+
+    def check():
+        tree = workspace.new_tree()
+        paths = _owned_paths(tree)
+        logger = _RecordingLogger()
+        recorder = _CountingRecorder(close_raises=True)
+        snapshot = TargetSnapshot(hwnd=1, runtime_id=(9, 9))
+        states = []
+
+        def explode(seconds, fn):
+            raise RuntimeError("injected schedule fault")
+
+        controller = SessionController(
+            paths=paths,
+            logger=logger,
+            recorder=recorder,
+            recognizer=_FakeRecognizer(),
+            show_state=lambda state, shown=None: states.append((state, shown)),
+            schedule=explode,
+            worker=lambda job: job(),
+            post=lambda fn: fn(),
+            capture=lambda: TargetResult(TargetOutcome.MATCH, snapshot),
+            focused=lambda target: TargetOutcome.MATCH,
+        )
+        # One press only; a second would retry the failing start and count twice.
+        controller.on_hotkey()
+        return (
+            _error_categories(logger.events) == ["microphone", "ui"]
+            and recorder.closes == 1
+            and states[-1:] == [("error", "Recording could not be started.")]
+        )
+
+    return _injected(check)
+
+
+def _run_start_error_categories(workspace) -> Outcome:
+    """Capture and microphone faults map to their own error categories."""
+
+    def check():
+        tree = workspace.new_tree()
+        paths = _owned_paths(tree)
+        logger = _RecordingLogger()
+        recorder = _CountingRecorder(start_raises=True)
+        snapshot = TargetSnapshot(hwnd=1, runtime_id=(9, 9))
+        states = []
+        captures = {"count": 0}
+
+        def capture_once():
+            captures["count"] += 1
+            if captures["count"] == 1:
+                raise RuntimeError("injected capture fault")
+            return TargetResult(TargetOutcome.MATCH, snapshot)
+
+        controller = SessionController(
+            paths=paths,
+            logger=logger,
+            recorder=recorder,
+            recognizer=_FakeRecognizer(),
+            show_state=lambda state, shown=None: states.append((state, shown)),
+            schedule=lambda seconds, fn: None,
+            worker=lambda job: job(),
+            post=lambda fn: fn(),
+            capture=capture_once,
+            focused=lambda target: TargetOutcome.MATCH,
+        )
+        controller.on_hotkey()  # fails at the capture stage
+        controller.on_hotkey()  # now fails at the microphone stage
+        return (
+            _error_categories(logger.events) == ["focus", "microphone"]
+            and recorder.closes == 0
+            and states[-2:]
+            == [
+                ("error", "Could not identify the target window."),
+                ("error", "Microphone could not be opened."),
+            ]
+        )
+
+    return _injected(check)
+
+
+def _snapshot_clipboard_text() -> str | None:
+    """Read clipboard text conservatively; None means unsafe to touch it."""
+    try:
+        user32 = ctypes.windll.user32
+        kernel = ctypes.windll.kernel32
+        user32.EnumClipboardFormats.argtypes = [wintypes.UINT]
+        user32.EnumClipboardFormats.restype = wintypes.UINT
+        user32.GetClipboardData.restype = wintypes.HANDLE
+        kernel.GlobalSize.argtypes = [wintypes.HGLOBAL]
+        kernel.GlobalSize.restype = ctypes.c_size_t
+        kernel.GlobalLock.argtypes = [wintypes.HGLOBAL]
+        kernel.GlobalLock.restype = ctypes.c_void_p
+        kernel.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+        if not user32.OpenClipboard(None):
+            return None
+        try:
+            formats = []
+            format_id = user32.EnumClipboardFormats(0)
+            while format_id:
+                formats.append(format_id)
+                format_id = user32.EnumClipboardFormats(format_id)
+            if not formats:
+                return ""
+            # Only pure CF_UNICODETEXT can be read without guessing encodings.
+            if formats != [13]:
+                return None
+            handle = user32.GetClipboardData(13)
+            if not handle:
+                return None
+            size = kernel.GlobalSize(handle)
+            pointer = kernel.GlobalLock(handle)
+            if not pointer or not size:
+                return None
+            try:
+                text = ctypes.string_at(pointer, size).decode("utf-16-le")
+            finally:
+                kernel.GlobalUnlock(handle)
+            return text.rstrip("\x00")
+        finally:
+            user32.CloseClipboard()
+    except Exception:
+        # Anything unexpected counts as unsafe; never trust a partial read.
+        return None
+
+
+def _matching_capture(attempts: int = 10) -> TargetResult | None:
+    """Capture the owned window, retrying briefly until it matches."""
+    for _ in range(attempts):
+        captured = capture_target_result()
+        if captured.outcome == TargetOutcome.MATCH and captured.target is not None:
+            return captured
+        time.sleep(0.05)
+    return None
+
+
+def _stable_focus(target: TargetSnapshot, checks: int = 3) -> bool:
+    """Repeat the production focus check until it agrees every time."""
+    for index in range(checks):
+        if index:
+            time.sleep(0.05)
+        outcome = check_focus(target)
+        if not isinstance(outcome, TargetOutcome) or outcome != TargetOutcome.MATCH:
+            return False
+    return True
+
+
+def _focus_still_matches(target: TargetSnapshot | None) -> bool:
+    """Report whether the owned window still holds focus."""
+    return target is not None and check_focus(target) == TargetOutcome.MATCH
+
+
+def _live_owned_window_focus() -> Outcome:
+    """Prove capture and focus checks agree on the harness-owned window."""
+    import tkinter as tk
+
+    root = tk.Tk()
+    try:
+        entry = tk.Entry(root)
+        entry.pack()
+        root.update()
+        entry.focus_force()
+        entry.focus_set()
+        root.update()
+        captured = capture_target_result()
+        if captured.outcome != TargetOutcome.MATCH or captured.target is None:
+            return Outcome(BLOCKED, LIVE, REASON_FOCUS_LOST)
+        if not _stable_focus(captured.target):
+            return Outcome(FAIL, LIVE, REASON_CHECK_FAILED)
+        return Outcome(PASS, LIVE)
+    finally:
+        try:
+            root.destroy()
+        except tk.TclError:
+            pass
+
+
+def _live_clipboard_paste_roundtrip() -> Outcome:
+    """Prove a guarded paste round-trips through the owned entry safely."""
+    import tkinter as tk
+
+    before = _snapshot_clipboard_text()
+    if before is None:
+        return Outcome(BLOCKED, LIVE, REASON_CLIPBOARD_UNSAFE)
+    root = tk.Tk()
+    try:
+        entry = tk.Entry(root)
+        entry.pack()
+        root.update()
+        entry.focus_force()
+        entry.focus_set()
+        root.update()
+        captured = _matching_capture()
+        if captured is None or captured.target is None:
+            return Outcome(BLOCKED, LIVE, REASON_FOCUS_LOST)
+        api = WindowsInsertion(owner=root.winfo_id())
+        result = paste_text_result(
+            SYNTHETIC_TEXT,
+            guard=lambda: _focus_still_matches(captured.target),
+            api=api,
+        )
+        if result != PasteOutcome.INPUT_SUBMITTED:
+            return Outcome(FAIL, LIVE, REASON_CHECK_FAILED)
+        time.sleep(0.2)
+        root.update()
+        if entry.get() != SYNTHETIC_TEXT:
+            return Outcome(FAIL, LIVE, REASON_CHECK_FAILED)
+        # Restore only while the clipboard still holds our synthetic text;
+        # a concurrent user change must never be overwritten.
+        if _snapshot_clipboard_text() != SYNTHETIC_TEXT:
+            return Outcome(BLOCKED, LIVE, REASON_CLIPBOARD_UNSAFE)
+        api.set_clipboard(before)
+        return Outcome(PASS, LIVE)
+    finally:
+        try:
+            root.destroy()
+        except tk.TclError:
+            pass
+
+
+def _live_indicator_overlay() -> Outcome:
+    """Prove the overlay is visible while recording and hidden when idle."""
+    import tkinter as tk
+
+    root = tk.Tk()
+    try:
+        indicator = Indicator(root=root)
+        user32 = ctypes.windll.user32
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        hwnd = root.winfo_id()
+        indicator.show("recording")
+        root.update()
+        if not user32.IsWindowVisible(hwnd):
+            return Outcome(FAIL, LIVE, REASON_CHECK_FAILED)
+        indicator.show("idle")
+        root.update()
+        if user32.IsWindowVisible(hwnd):
+            return Outcome(FAIL, LIVE, REASON_CHECK_FAILED)
+        indicator.close()
+    finally:
+        try:
+            # The adapter may already have destroyed the window.
+            root.destroy()
+        except tk.TclError:
+            pass
+    return Outcome(PASS, LIVE)
+
+
+SCENARIOS: tuple[Scenario, ...] = (
+    Scenario(name="drain-recovery", run=_run_drain_recovery),
+    Scenario(name="recovered-text-copyable", run=_run_recovered_text_copyable),
+    Scenario(name="no-duplicate-after-submit", run=_run_no_duplicate_after_submit),
+    Scenario(name="logging-privacy", run=_run_logging_privacy),
+    Scenario(
+        name="start-failure-cleanup-origin", run=_run_start_failure_cleanup_origin
+    ),
+    Scenario(name="start-error-categories", run=_run_start_error_categories),
+    Scenario(
+        name="owned-window-focus",
+        requires=LIVE_REQUIRES,
+        run=lambda workspace: _live_owned_window_focus(),
+    ),
+    Scenario(
+        name="clipboard-paste-roundtrip",
+        requires=LIVE_REQUIRES,
+        run=lambda workspace: _live_clipboard_paste_roundtrip(),
+    ),
+    Scenario(
+        name="indicator-overlay",
+        requires=LIVE_REQUIRES,
+        run=lambda workspace: _live_indicator_overlay(),
+    ),
+)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

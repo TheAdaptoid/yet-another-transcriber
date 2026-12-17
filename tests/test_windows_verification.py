@@ -14,6 +14,35 @@ runner = importlib.util.module_from_spec(spec)
 sys.modules["windows_verification"] = runner
 spec.loader.exec_module(runner)
 
+INJECTED_SCENARIO_NAMES = frozenset(
+    {
+        "drain-recovery",
+        "recovered-text-copyable",
+        "no-duplicate-after-submit",
+        "logging-privacy",
+        "start-failure-cleanup-origin",
+        "start-error-categories",
+    }
+)
+LIVE_SCENARIO_NAMES = frozenset(
+    {"owned-window-focus", "clipboard-paste-roundtrip", "indicator-overlay"}
+)
+LIVE_SEAM_NAMES = (
+    "_live_owned_window_focus",
+    "_live_clipboard_paste_roundtrip",
+    "_live_indicator_overlay",
+)
+
+
+def scenario_named(name):
+    """Return one registry scenario by name."""
+    return next(scenario for scenario in runner.SCENARIOS if scenario.name == name)
+
+
+def live_scenarios():
+    """Return the registry scenarios that need an interactive desktop."""
+    return [s for s in runner.SCENARIOS if s.name in LIVE_SCENARIO_NAMES]
+
 
 def ready_probes(**overrides):
     """Return readiness probes; overrides may set False or raise an error."""
@@ -409,3 +438,172 @@ def test_cli_opt_in_runs_ready_scenarios_and_reports_failures(
     assert [entry["status"] for entry in report["results"]] == ["pass", "fail"]
     assert ran == ["pass", "fail"]
     assert code == 1
+
+
+def test_registry_declares_injected_and_live_scenarios_with_honest_prerequisites():
+    names = {scenario.name for scenario in runner.SCENARIOS}
+    assert len(runner.SCENARIOS) == 9
+    assert names == INJECTED_SCENARIO_NAMES | LIVE_SCENARIO_NAMES
+    for scenario in runner.SCENARIOS:
+        assert callable(scenario.run)
+        if scenario.name in INJECTED_SCENARIO_NAMES:
+            # Fault-injected cases must never demand desktop prerequisites.
+            assert scenario.requires == ()
+        else:
+            assert set(scenario.requires) == {
+                "interactive_desktop",
+                "no_running_instance",
+            }
+
+
+def test_owned_workspace_new_tree_tracks_directories_and_cleanup_removes_only_those(
+    tmp_path,
+):
+    workspace = runner.OwnedWorkspace(tmp_path)
+    tree = workspace.new_tree()
+    assert tree.parent == tmp_path
+    assert tree.name.startswith(runner.OwnedWorkspace.PREFIX)
+    (tree / "inner").mkdir()
+    (tree / "inner" / "note.txt").write_text("owned scratch", encoding="utf-8")
+    unrelated = tmp_path / "keep.txt"
+    unrelated.write_text("keep me", encoding="utf-8")
+    workspace.cleanup()
+    assert not tree.exists()
+    assert unrelated.read_text(encoding="utf-8") == "keep me"
+    workspace.cleanup()
+
+
+def test_injected_registry_scenarios_run_headlessly_and_report_privately(tmp_path):
+    injected = [s for s in runner.SCENARIOS if s.name in INJECTED_SCENARIO_NAMES]
+    assert len(injected) == 6
+    results = runner.run_verification(
+        injected, ready_probes(), runner.OwnedWorkspace(tmp_path), opt_in=True
+    )
+    assert {result.status for result in results} == {runner.PASS}
+    assert {result.mode for result in results} == {runner.INJECTED}
+    assert all(result.reason == "" for result in results)
+    report = runner.render_report(results, runner.preflight(ready_probes()))
+    text = json.dumps(report)
+    assert "fake-secret" not in text
+    assert list(tmp_path.glob("yat-verify-*")) == []
+
+
+def test_live_registry_scenarios_block_before_any_seam_runs(monkeypatch):
+    calls = []
+
+    def recording():
+        calls.append(True)
+        return runner.Outcome(runner.PASS, runner.LIVE)
+
+    for name in LIVE_SEAM_NAMES:
+        monkeypatch.setattr(runner, name, recording)
+    scenarios = live_scenarios()
+    assert len(scenarios) == 3
+    workspace = runner.OwnedWorkspace(Path("."))
+
+    locked = runner.run_verification(
+        scenarios, ready_probes(interactive_desktop=False), workspace, opt_in=True
+    )
+    assert {result.status for result in locked} == {runner.BLOCKED}
+    assert {result.reason for result in locked} == {runner.REASON_DESKTOP_UNAVAILABLE}
+
+    running = runner.run_verification(
+        scenarios, ready_probes(no_running_instance=False), workspace, opt_in=True
+    )
+    assert {result.status for result in running} == {runner.BLOCKED}
+    assert {result.reason for result in running} == {runner.REASON_INSTANCE_RUNNING}
+
+    broken = runner.run_verification(
+        scenarios,
+        ready_probes(interactive_desktop=OSError("probe failed")),
+        workspace,
+        opt_in=True,
+    )
+    assert {result.status for result in broken} == {runner.BLOCKED}
+    assert {result.reason for result in broken} == {runner.REASON_PROBE_UNAVAILABLE}
+    assert calls == []
+
+
+def test_live_scenario_reports_seam_outcomes_and_withheld_failures(monkeypatch):
+    monkeypatch.setattr(
+        runner,
+        "_live_owned_window_focus",
+        lambda: runner.Outcome(runner.PASS, runner.LIVE),
+    )
+
+    def raiser():
+        raise RuntimeError("secret clipboard contents leaked here")
+
+    monkeypatch.setattr(runner, "_live_clipboard_paste_roundtrip", raiser)
+    monkeypatch.setattr(runner, "_live_indicator_overlay", lambda: "not-an-outcome")
+    scenarios = [
+        scenario_named(name)
+        for name in (
+            "owned-window-focus",
+            "clipboard-paste-roundtrip",
+            "indicator-overlay",
+        )
+    ]
+    results = runner.run_verification(
+        scenarios, ready_probes(), runner.OwnedWorkspace(Path(".")), opt_in=True
+    )
+    # One broken scenario must not sink the others in the same run.
+    assert [result.status for result in results] == [
+        runner.PASS,
+        runner.FAIL,
+        runner.FAIL,
+    ]
+    assert results[0].mode == runner.LIVE
+    assert results[0].reason == ""
+    assert results[1].reason == runner.REASON_SCENARIO_ERROR
+    assert results[2].reason == runner.REASON_INVALID_RESULT
+    text = json.dumps(runner.render_report(results, runner.preflight(ready_probes())))
+    assert "secret clipboard contents leaked here" not in text
+
+
+def test_declared_check_failure_reason_passes_through_unchanged(monkeypatch):
+    assert runner.REASON_CHECK_FAILED in runner.REASONS
+
+    def failing():
+        return runner.Outcome(runner.FAIL, runner.LIVE, runner.REASON_CHECK_FAILED)
+
+    monkeypatch.setattr(runner, "_live_owned_window_focus", failing)
+    results = runner.run_verification(
+        [scenario_named("owned-window-focus")],
+        ready_probes(),
+        runner.OwnedWorkspace(Path(".")),
+        opt_in=True,
+    )
+    assert results[0].status == runner.FAIL
+    assert results[0].mode == runner.LIVE
+    assert results[0].reason == runner.REASON_CHECK_FAILED
+
+    def leaky():
+        return runner.Outcome(
+            runner.FAIL, runner.LIVE, "a private window title leaked here"
+        )
+
+    monkeypatch.setattr(runner, "_live_owned_window_focus", leaky)
+    results = runner.run_verification(
+        [scenario_named("owned-window-focus")],
+        ready_probes(),
+        runner.OwnedWorkspace(Path(".")),
+        opt_in=True,
+    )
+    assert results[0].reason == ""
+
+
+def test_fault_scenario_self_check_reports_when_invariant_breaks(monkeypatch):
+    # Break recovery in production so the scenario must report an honest fail.
+    monkeypatch.setattr(
+        runner.SessionController, "_recover_text", lambda self, text: None
+    )
+    results = runner.run_verification(
+        [scenario_named("recovered-text-copyable")],
+        ready_probes(),
+        runner.OwnedWorkspace(Path(".")),
+        opt_in=True,
+    )
+    assert results[0].status == runner.FAIL
+    assert results[0].mode == runner.INJECTED
+    assert results[0].reason == runner.REASON_CHECK_FAILED
