@@ -108,6 +108,9 @@ class SessionController:
         self.generation += 1
         generation = self.generation
         self.session_id = uuid.uuid4().hex
+        # Track where start failed so cleanup and reporting match the origin.
+        stage = "capture"
+        mic_opened = False
         try:
             captured = self.capture()
             if isinstance(captured, TargetResult):
@@ -117,24 +120,48 @@ class SessionController:
                 )
             else:
                 self.target = captured
+            stage = "microphone"
             started = self.clock()
             self.recorder.start()
+            mic_opened = True
+            stage = "ui"
             self._event("mic_open", started)
             self.record_start = self.clock()
             self.state = "recording"
             self.show_state("recording", None)
             self.schedule(MAX_SECONDS, lambda: self._limit_for(generation))
         except Exception as exc:
+            # Reset state before reporting so a failed callback cannot wedge the
+            # controller; never log raw exception text.
             self.state = "idle"
-            log_event(
-                self.logger, self.session_id, "error", error_category="microphone"
-            )
-            message = (
-                str(exc)
-                if isinstance(exc, MicrophoneError)
-                else "Microphone could not be opened."
-            )
-            self.show_state("error", message)
+            if mic_opened:
+                try:
+                    self.recorder.close()
+                except Exception:
+                    # Cleanup failed after an open recorder; log it under its own
+                    # origin and keep reporting the original failure below.
+                    log_event(
+                        self.logger,
+                        self.session_id,
+                        "error",
+                        error_category="microphone",
+                    )
+            if stage == "capture":
+                log_event(self.logger, self.session_id, "error", error_category="focus")
+                self.show_state("error", "Could not identify the target window.")
+            elif stage == "microphone":
+                log_event(
+                    self.logger, self.session_id, "error", error_category="microphone"
+                )
+                message = (
+                    str(exc)
+                    if isinstance(exc, MicrophoneError)
+                    else "Microphone could not be opened."
+                )
+                self.show_state("error", message)
+            else:
+                log_event(self.logger, self.session_id, "error", error_category="ui")
+                self.show_state("error", "Recording could not be started.")
 
     def _limit_for(self, generation):
         if generation == self.generation:

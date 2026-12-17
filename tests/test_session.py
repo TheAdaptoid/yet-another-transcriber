@@ -5,6 +5,7 @@ import pytest
 
 from transcriber.config import Paths
 from transcriber.diagnostics import make_logger
+from transcriber.microphones import MicrophoneError
 from transcriber.session import SessionController
 from transcriber.targets import TargetSnapshot
 
@@ -13,6 +14,7 @@ class Recorder:
     def __init__(self):
         self.starts = 0
         self.stops = 0
+        self.closes = 0
 
     def start(self):
         self.starts += 1
@@ -22,7 +24,7 @@ class Recorder:
         return np.array([1000], dtype=np.int16)
 
     def close(self):
-        pass
+        self.closes += 1
 
 
 class Recognizer:
@@ -496,3 +498,103 @@ def test_controller_recovery_logging_failure_does_not_leak_exception_text(
     finish_work(work, ui)
 
     assert "private words" not in capsys.readouterr().err
+
+
+def test_capture_failure_reports_focus_without_opening_device(tmp_path):
+    ctl, rec, _, states, _, _, _, _, _, paths = setup_controller(tmp_path)
+
+    def fail_capture():
+        raise RuntimeError("focus service unavailable")
+
+    ctl.capture = fail_capture
+    ctl.on_hotkey()
+    assert ctl.state == "idle"
+    assert rec.starts == 0 and rec.closes == 0  # No device was opened.
+    records = [json.loads(line) for line in paths.log.read_text().splitlines()]
+    errors = [r for r in records if r["event"] == "error"]
+    assert len(errors) == 1 and errors[0]["error_category"] == "focus"
+    assert states[-1] == ("error", "Could not identify the target window.")
+    assert "focus service unavailable" not in paths.log.read_text()
+
+
+@pytest.mark.parametrize(
+    ("exc", "message"),
+    [
+        (MicrophoneError("Microphone unavailable."), "Microphone unavailable."),
+        (RuntimeError("Already recording."), "Microphone could not be opened."),
+    ],
+)
+def test_mic_open_failure_keeps_message_and_does_not_double_close(
+    tmp_path, exc, message
+):
+    ctl, rec, _, states, _, _, _, _, _, paths = setup_controller(tmp_path)
+
+    def fail_start():
+        raise exc
+
+    rec.start = fail_start
+    ctl.on_hotkey()
+    assert ctl.state == "idle"
+    # Recorder.start cleans up its own failure; the session must not close again.
+    assert rec.closes == 0
+    records = [json.loads(line) for line in paths.log.read_text().splitlines()]
+    errors = [r for r in records if r["event"] == "error"]
+    assert len(errors) == 1 and errors[0]["error_category"] == "microphone"
+    assert states[-1] == ("error", message)
+    assert message not in paths.log.read_text()
+
+
+def test_display_failure_after_start_closes_recorder_and_reports_ui(tmp_path):
+    ctl, rec, _, states, timers, _, _, _, _, paths = setup_controller(tmp_path)
+
+    def fail_show(state, text=None):
+        states.append((state, text))
+        if state == "recording":
+            raise RuntimeError("indicator unavailable")
+
+    ctl.show_state = fail_show
+    ctl.on_hotkey()
+    assert ctl.state == "idle"
+    assert rec.closes == 1  # The open recorder must not leak.
+    assert timers == []  # Scheduling never ran after the display failed.
+    records = [json.loads(line) for line in paths.log.read_text().splitlines()]
+    errors = [r for r in records if r["event"] == "error"]
+    assert len(errors) == 1 and errors[0]["error_category"] == "ui"
+    assert states[-1] == ("error", "Recording could not be started.")
+    assert "indicator unavailable" not in paths.log.read_text()
+
+
+def test_schedule_failure_after_start_closes_recorder_and_reports_ui(tmp_path):
+    ctl, rec, _, states, timers, _, _, _, _, paths = setup_controller(tmp_path)
+
+    def fail_schedule(delay, fn):
+        raise RuntimeError("timer unavailable")
+
+    ctl.schedule = fail_schedule
+    ctl.on_hotkey()
+    assert ctl.state == "idle"
+    assert rec.closes == 1  # The open recorder must not leak.
+    assert timers == []
+    records = [json.loads(line) for line in paths.log.read_text().splitlines()]
+    errors = [r for r in records if r["event"] == "error"]
+    assert len(errors) == 1 and errors[0]["error_category"] == "ui"
+    assert states[-1] == ("error", "Recording could not be started.")
+
+
+def test_post_start_cleanup_failure_logs_both_errors_and_still_reports(tmp_path):
+    ctl, rec, _, states, _, _, _, _, _, paths = setup_controller(tmp_path)
+
+    def fail_schedule(delay, fn):
+        raise RuntimeError("timer unavailable")
+
+    def fail_close():
+        raise OSError("audio device busy")
+
+    ctl.schedule = fail_schedule
+    rec.close = fail_close
+    ctl.on_hotkey()
+    assert ctl.state == "idle"  # State resets even when cleanup fails.
+    records = [json.loads(line) for line in paths.log.read_text().splitlines()]
+    categories = [r["error_category"] for r in records if r["event"] == "error"]
+    assert categories == ["microphone", "ui"]  # Cleanup error, then the origin.
+    assert states[-1] == ("error", "Recording could not be started.")

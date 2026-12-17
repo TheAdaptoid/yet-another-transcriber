@@ -40,6 +40,7 @@ _STRING_VALUES = {
         "clipboard",
         "paste",
         "hotkey",
+        "ui",
         "unknown",
     },
 }
