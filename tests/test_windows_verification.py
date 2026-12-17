@@ -455,10 +455,14 @@ def test_registry_declares_injected_and_live_scenarios_with_honest_prerequisites
             # Fault-injected cases must never demand desktop prerequisites.
             assert scenario.requires == ()
         else:
-            assert set(scenario.requires) == {
+            assert set(scenario.requires) >= {
                 "interactive_desktop",
                 "no_running_instance",
             }
+    assert "assets_verified" in scenario_named("live-end-to-end").requires
+    assert "clipboard_empty" in scenario_named("clipboard-paste-roundtrip").requires
+    assert "microphone_opt_in" in scenario_named("live-end-to-end").requires
+    assert "microphone_ready" in scenario_named("live-end-to-end").requires
 
 
 def test_owned_workspace_new_tree_tracks_directories_and_cleanup_removes_only_those(
@@ -529,14 +533,81 @@ def test_live_registry_scenarios_block_before_any_seam_runs(monkeypatch):
     assert calls == []
 
 
-def test_live_clipboard_and_end_to_end_are_explicitly_blocked():
-    assert runner._live_clipboard_paste_roundtrip().status == runner.BLOCKED
+def test_clipboard_cleanup_is_locked_and_end_to_end_requires_explicit_mic_opt_in():
+    closed = []
+    cleared = []
+
+    # Clipboard ownership must be rechecked only after the lock is acquired.
+    result = runner._clear_test_clipboard(
+        17,
+        sequence_number=lambda: 17,
+        open_clipboard=lambda: True,
+        clipboard_formats=lambda: [13],
+        empty_clipboard=lambda: cleared.append(True) or True,
+        close_clipboard=lambda: closed.append(True),
+    )
+    assert result
+    assert cleared == [True]
+    assert closed == [True]
+
+    # A concurrent clipboard change must not be erased.
+    cleared.clear()
+    result = runner._clear_test_clipboard(
+        17,
+        sequence_number=lambda: 18,
+        open_clipboard=lambda: True,
+        clipboard_formats=lambda: [13],
+        empty_clipboard=lambda: cleared.append(True) or True,
+        close_clipboard=lambda: closed.append(True),
+    )
+    assert not result
+    assert cleared == []
+    assert closed == [True, True]
+
+    writes = []
+    for sequence, formats in ((18, []), (17, [13])):
+        result = runner._claim_empty_clipboard(
+            17,
+            sequence_number=lambda sequence=sequence: sequence,
+            open_clipboard=lambda: True,
+            clipboard_formats=lambda formats=formats: formats,
+            write_payload=lambda: writes.append(True) or True,
+            close_clipboard=lambda: closed.append(True),
+        )
+        assert not result
+    assert writes == []
+
     live = scenario_named("live-end-to-end")
     result = runner.run_verification(
-        [live], ready_probes(), runner.OwnedWorkspace(Path(".")), opt_in=True
+        [live],
+        ready_probes(microphone_opt_in=False),
+        runner.OwnedWorkspace(Path(".")),
+        opt_in=True,
     )[0]
     assert result.status == runner.BLOCKED
     assert result.mode == runner.NONE
+    assert result.reason == runner.REASON_MICROPHONE_OPT_IN
+
+
+def test_clipboard_scenario_requires_confirmed_empty_clipboard_before_running():
+    ran = []
+    scenario = scenario_named("clipboard-paste-roundtrip")
+    scenario = runner.Scenario(
+        scenario.name,
+        run=lambda workspace: (
+            ran.append(True) or runner.Outcome(runner.PASS, runner.LIVE)
+        ),
+        requires=scenario.requires,
+    )
+    result = runner.run_verification(
+        [scenario],
+        ready_probes(clipboard_empty=False),
+        runner.OwnedWorkspace(Path(".")),
+        opt_in=True,
+    )[0]
+    assert result.status == runner.BLOCKED
+    assert result.reason == runner.REASON_CLIPBOARD_NOT_EMPTY
+    assert ran == []
 
 
 def test_matching_capture_rejects_an_unowned_foreground_window(monkeypatch):

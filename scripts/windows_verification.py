@@ -12,19 +12,26 @@ import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from ctypes import wintypes
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from logging import Logger
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 
 from transcriber import service
 from transcriber.__main__ import Runtime, check_assets
+from transcriber.audio import Recorder
 from transcriber.config import MODEL_NAME, Paths
 from transcriber.diagnostics import make_logger
 from transcriber.indicator import Indicator
 from transcriber.insertion import (
     ClipboardOutcome,
     PasteOutcome,
+    WindowsInsertion,
+    paste_text_result,
+    safe_text,
 )
+from transcriber.recognizer import Recognizer
 from transcriber.session import SessionController
 from transcriber.targets import (
     TargetOutcome,
@@ -55,15 +62,18 @@ REASON_INSTANCE_RUNNING = "another YAT instance is running and will not be inter
 REASON_ASSETS_MISSING = "runtime assets or manifest verification failed"
 REASON_FOCUS_LOST = "the focused window is no longer the owned test target"
 REASON_CLIPBOARD_UNSAFE = "clipboard contents cannot be preserved safely"
+REASON_CLIPBOARD_NOT_EMPTY = (
+    "clear the clipboard, then confirm --confirm-empty-clipboard"
+)
+REASON_CLIPBOARD_CHANGED = "clipboard changed during the test; it was left untouched"
+REASON_MICROPHONE_OPT_IN = "microphone use requires --confirm-microphone"
+REASON_MICROPHONE_UNAVAILABLE = (
+    "microphone is unavailable; run 'yat doctor' and 'yat microphone list'"
+)
 REASON_PROBE_UNAVAILABLE = "prerequisite check is unavailable"
 REASON_SCENARIO_ERROR = "scenario raised an unexpected error; details withheld"
 REASON_INVALID_RESULT = "scenario produced an invalid result"
 REASON_CHECK_FAILED = "scenario invariant check failed; details withheld"
-REASON_E2E_UNAVAILABLE = (
-    "live end-to-end is unavailable: safe microphone/VAD/recognizer orchestration "
-    "and atomic clipboard restoration are not implemented"
-)
-
 # Synthetic payloads prove the flows without ever carrying private content.
 SYNTHETIC_TEXT = "synthetic verification phrase"
 FAKE_SECRET = "fake-secret transcript words"
@@ -75,6 +85,9 @@ PREREQUISITES: Mapping[str, str] = {
     "assets_verified": REASON_ASSETS_MISSING,
     "owned_focus": REASON_FOCUS_LOST,
     "clipboard_preservable": REASON_CLIPBOARD_UNSAFE,
+    "clipboard_empty": REASON_CLIPBOARD_NOT_EMPTY,
+    "microphone_opt_in": REASON_MICROPHONE_OPT_IN,
+    "microphone_ready": REASON_MICROPHONE_UNAVAILABLE,
 }
 STATIC_PREREQUISITES: tuple[str, ...] = (
     "interactive_desktop",
@@ -89,11 +102,14 @@ REASONS = frozenset(
         REASON_ASSETS_MISSING,
         REASON_FOCUS_LOST,
         REASON_CLIPBOARD_UNSAFE,
+        REASON_CLIPBOARD_NOT_EMPTY,
+        REASON_CLIPBOARD_CHANGED,
+        REASON_MICROPHONE_OPT_IN,
+        REASON_MICROPHONE_UNAVAILABLE,
         REASON_PROBE_UNAVAILABLE,
         REASON_SCENARIO_ERROR,
         REASON_INVALID_RESULT,
         REASON_CHECK_FAILED,
-        REASON_E2E_UNAVAILABLE,
     }
 )
 
@@ -330,12 +346,24 @@ def assets_verified() -> bool:
         return False
 
 
+def microphone_ready() -> bool:
+    """Check the selected/default device format without opening a stream."""
+    from transcriber.microphones import check_format, resolve_device
+
+    try:
+        check_format(resolve_device())
+        return True
+    except Exception:
+        return False
+
+
 def build_probes() -> dict[str, Callable[[], bool]]:
     """Return read-only readiness probes; none of them disturb the desktop."""
     return {
         "interactive_desktop": desktop_interactive,
         "no_running_instance": lambda: not instance_active(),
         "assets_verified": assets_verified,
+        "microphone_ready": microphone_ready,
     }
 
 
@@ -706,49 +734,164 @@ def _run_start_error_categories(workspace) -> Outcome:
     return _injected(check)
 
 
-def _snapshot_clipboard_text() -> str | None:
-    """Read clipboard text conservatively; None means unsafe to touch it."""
+def _clipboard_is_empty() -> bool:
+    """Return True only when the clipboard has no formats."""
     try:
-        user32 = ctypes.windll.user32
-        kernel = ctypes.windll.kernel32
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.OpenClipboard.argtypes = [wintypes.HWND]
         user32.EnumClipboardFormats.argtypes = [wintypes.UINT]
         user32.EnumClipboardFormats.restype = wintypes.UINT
-        user32.GetClipboardData.restype = wintypes.HANDLE
-        kernel.GlobalSize.argtypes = [wintypes.HGLOBAL]
-        kernel.GlobalSize.restype = ctypes.c_size_t
-        kernel.GlobalLock.argtypes = [wintypes.HGLOBAL]
-        kernel.GlobalLock.restype = ctypes.c_void_p
-        kernel.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
         if not user32.OpenClipboard(None):
-            return None
+            return False
         try:
-            formats = []
-            format_id = user32.EnumClipboardFormats(0)
-            while format_id:
-                formats.append(format_id)
-                format_id = user32.EnumClipboardFormats(format_id)
-            if not formats:
-                return ""
-            # Only pure CF_UNICODETEXT can be read without guessing encodings.
-            if formats != [13]:
-                return None
-            handle = user32.GetClipboardData(13)
-            if not handle:
-                return None
-            size = kernel.GlobalSize(handle)
-            pointer = kernel.GlobalLock(handle)
-            if not pointer or not size:
-                return None
-            try:
-                text = ctypes.string_at(pointer, size).decode("utf-16-le")
-            finally:
-                kernel.GlobalUnlock(handle)
-            return text.rstrip("\x00")
+            ctypes.set_last_error(0)
+            first = user32.EnumClipboardFormats(0)
+            return first == 0 and ctypes.get_last_error() == 0
         finally:
             user32.CloseClipboard()
     except Exception:
-        # Anything unexpected counts as unsafe; never trust a partial read.
-        return None
+        return False
+
+
+def _clipboard_formats(user32) -> list[int]:
+    """Enumerate clipboard formats while the caller owns the clipboard lock."""
+    user32.EnumClipboardFormats.argtypes = [wintypes.UINT]
+    user32.EnumClipboardFormats.restype = wintypes.UINT
+    found = []
+    ctypes.set_last_error(0)
+    current = user32.EnumClipboardFormats(0)
+    if current == 0 and ctypes.get_last_error():
+        raise OSError("Cannot enumerate clipboard formats")
+    while current:
+        found.append(int(current))
+        ctypes.set_last_error(0)
+        current = user32.EnumClipboardFormats(current)
+        if current == 0 and ctypes.get_last_error():
+            raise OSError("Cannot enumerate clipboard formats")
+    return found
+
+
+def _clear_test_clipboard(
+    expected_sequence: int,
+    *,
+    sequence_number: Callable[[], int],
+    open_clipboard: Callable[[], bool],
+    clipboard_formats: Callable[[], list[int]],
+    empty_clipboard: Callable[[], bool],
+    close_clipboard: Callable[[], None],
+) -> bool:
+    """Clear only our Unicode payload while holding the clipboard lock."""
+    if not open_clipboard():
+        return False
+    try:
+        # The lock prevents another writer between this check and EmptyClipboard.
+        if sequence_number() != expected_sequence:
+            return False
+        if clipboard_formats() != [13]:
+            return False
+        return empty_clipboard()
+    finally:
+        close_clipboard()
+
+
+def _claim_empty_clipboard(
+    expected_sequence: int,
+    *,
+    sequence_number: Callable[[], int],
+    open_clipboard: Callable[[], bool],
+    clipboard_formats: Callable[[], list[int]],
+    write_payload: Callable[[], bool],
+    close_clipboard: Callable[[], None],
+) -> bool:
+    """Write only into an unchanged empty clipboard while holding its lock."""
+    if not open_clipboard():
+        return False
+    try:
+        if sequence_number() != expected_sequence or clipboard_formats():
+            return False
+        return write_payload()
+    finally:
+        close_clipboard()
+
+
+def _clear_owned_clipboard(expected_sequence: int) -> bool:
+    """Clear our test clipboard payload only if no writer changed it."""
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.GetClipboardSequenceNumber.restype = wintypes.DWORD
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.EnumClipboardFormats.argtypes = [wintypes.UINT]
+    user32.EnumClipboardFormats.restype = wintypes.UINT
+
+    return _clear_test_clipboard(
+        expected_sequence,
+        sequence_number=lambda: int(user32.GetClipboardSequenceNumber()),
+        open_clipboard=lambda: bool(user32.OpenClipboard(None)),
+        clipboard_formats=lambda: _clipboard_formats(user32),
+        empty_clipboard=lambda: bool(user32.EmptyClipboard()),
+        close_clipboard=user32.CloseClipboard,
+    )
+
+
+class _TestInsertion(WindowsInsertion):
+    """Claim an empty clipboard atomically and capture the owned write."""
+
+    def __init__(self, owner: int):
+        super().__init__(owner)
+        user32 = ctypes.windll.user32
+        user32.GetClipboardSequenceNumber.restype = wintypes.DWORD
+        self._initial_sequence = int(user32.GetClipboardSequenceNumber())
+        self.sequence_number: int | None = None
+
+    def set_clipboard(self, text: str) -> bool:
+        if not self.owner:
+            return False
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+        kernel.GlobalAlloc.restype = wintypes.HGLOBAL
+        kernel.GlobalLock.argtypes = [wintypes.HGLOBAL]
+        kernel.GlobalLock.restype = ctypes.c_void_p
+        kernel.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+        kernel.GlobalFree.argtypes = [wintypes.HGLOBAL]
+        user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+        user32.SetClipboardData.restype = wintypes.HANDLE
+        user32.GetClipboardSequenceNumber.restype = wintypes.DWORD
+        user32.OpenClipboard.argtypes = [wintypes.HWND]
+        user32.EnumClipboardFormats.argtypes = [wintypes.UINT]
+        user32.EnumClipboardFormats.restype = wintypes.UINT
+        data = (text + "\0").encode("utf-16-le")
+        handle = kernel.GlobalAlloc(0x0002, len(data))
+        if not handle:
+            return False
+        owned = True
+        try:
+            pointer = kernel.GlobalLock(handle)
+            if not pointer:
+                return False
+            ctypes.memmove(pointer, data, len(data))
+            kernel.GlobalUnlock(handle)
+
+            def write_payload() -> bool:
+                nonlocal owned
+                if not user32.EmptyClipboard():
+                    return False
+                if not user32.SetClipboardData(13, handle):
+                    return False
+                owned = False
+                self.sequence_number = int(user32.GetClipboardSequenceNumber())
+                return True
+
+            return _claim_empty_clipboard(
+                self._initial_sequence,
+                sequence_number=lambda: int(user32.GetClipboardSequenceNumber()),
+                open_clipboard=lambda: bool(user32.OpenClipboard(self.owner)),
+                clipboard_formats=lambda: _clipboard_formats(user32),
+                write_payload=write_payload,
+                close_clipboard=user32.CloseClipboard,
+            )
+        finally:
+            if owned:
+                kernel.GlobalFree(handle)
 
 
 def _matching_capture(
@@ -838,8 +981,157 @@ def _live_owned_window_focus() -> Outcome:
 
 
 def _live_clipboard_paste_roundtrip() -> Outcome:
-    """Fail closed until clipboard formats can be restored atomically."""
-    return Outcome(BLOCKED, LIVE, REASON_CLIPBOARD_UNSAFE)
+    """Paste synthetic text into an owned field and safely clear our payload."""
+    import tkinter as tk
+
+    if not _clipboard_is_empty():
+        return Outcome(BLOCKED, LIVE, REASON_CLIPBOARD_NOT_EMPTY)
+    root = tk.Tk()
+    insertion = None
+    submitted = False
+    outcome = Outcome(FAIL, LIVE, REASON_CHECK_FAILED)
+    try:
+        entry = tk.Entry(root, width=48)
+        entry.pack(padx=16, pady=16)
+        root.update()
+        entry.focus_force()
+        entry.focus_set()
+        root.update()
+        owner = int(root.winfo_id())
+        target = _matching_capture(owner, focused_hwnd=lambda: _focused_window(root))
+        if target is None or target.target is None or not _stable_focus(target.target):
+            outcome = Outcome(BLOCKED, LIVE, REASON_FOCUS_LOST)
+        else:
+            insertion = _TestInsertion(owner)
+            paste_result = paste_text_result(
+                SYNTHETIC_TEXT,
+                api=insertion,
+                guard=lambda: _focus_still_matches(
+                    target.target, owner, lambda: _focused_window(root)
+                ),
+            )
+            submitted = paste_result == PasteOutcome.INPUT_SUBMITTED
+            root.update()
+            if submitted and entry.get() == SYNTHETIC_TEXT:
+                outcome = Outcome(PASS, LIVE)
+    finally:
+        cleanup_ok = True
+        if insertion is not None and insertion.sequence_number is not None:
+            cleanup_ok = _clear_owned_clipboard(insertion.sequence_number)
+        try:
+            root.destroy()
+        except tk.TclError:
+            pass
+    if (
+        insertion is not None
+        and insertion.sequence_number is not None
+        and not cleanup_ok
+    ):
+        return Outcome(BLOCKED, LIVE, REASON_CLIPBOARD_CHANGED)
+    return outcome
+
+
+def _live_end_to_end(workspace: OwnedWorkspace) -> Outcome:
+    """Record a prompted phrase, run pinned local VAD recognition, and paste."""
+    import tkinter as tk
+
+    from transcriber.recognizer import RecognitionError
+
+    if not _clipboard_is_empty():
+        return Outcome(BLOCKED, LIVE, REASON_CLIPBOARD_NOT_EMPTY)
+    tree = workspace.new_tree()
+    paths = replace(Paths.for_home(Path(os.environ["USERPROFILE"])), tmp=tree / "tmp")
+    logger = _RecordingLogger()
+    recorder = Recorder()
+    recognizer = Recognizer(cast(Logger, logger))
+    root = tk.Tk()
+    entry = tk.Entry(root, width=48)
+    entry.pack(padx=16, pady=8)
+    prompt = tk.Label(
+        root,
+        text="Speak “YAT verification phrase” when recording starts (5 seconds).",
+    )
+    prompt.pack(padx=16, pady=8)
+    root.update()
+    entry.focus_force()
+    entry.focus_set()
+    root.update()
+    owner = int(root.winfo_id())
+    insertion = _TestInsertion(owner)
+    completion: list[tuple[str, str | None]] = []
+    expected_text: list[str] = []
+
+    def show_state(state, shown=None):
+        del shown
+        if state == "idle":
+            root.after_idle(root.quit)
+        elif state == "error":
+            completion.append(("error", None))
+            root.after_idle(root.quit)
+
+    def paste(text, **kwargs):
+        expected_text.append(safe_text(text))
+        return paste_text_result(text, api=insertion, **kwargs)
+
+    controller = SessionController(
+        paths=paths,
+        logger=logger,
+        recorder=recorder,
+        recognizer=recognizer,
+        show_state=show_state,
+        schedule=lambda seconds, fn: root.after(int(seconds * 1000), fn),
+        worker=lambda job: job(),
+        post=lambda fn: fn(),
+        paste=paste,
+        copy=lambda text: ClipboardOutcome.FAILED,
+    )
+    try:
+        root.after(750, controller.on_hotkey)
+        root.after(5750, controller.on_hotkey)
+        root.mainloop()
+        if not _end_to_end_completed(
+            completion, controller, recorder, expected_text, entry
+        ):
+            return Outcome(FAIL, LIVE, REASON_CHECK_FAILED)
+        cleanup = _end_to_end_clipboard_cleanup(insertion)
+        if cleanup is not None:
+            return cleanup
+        return Outcome(PASS, LIVE)
+    except RecognitionError:
+        return Outcome(FAIL, LIVE, REASON_CHECK_FAILED)
+    finally:
+        try:
+            controller.close()
+        finally:
+            try:
+                recognizer.close()
+            finally:
+                _close_logs(logger)
+                try:
+                    root.destroy()
+                except tk.TclError:
+                    pass
+
+
+def _end_to_end_completed(completion, controller, recorder, expected_text, entry):
+    """Check recognition, insertion, idle state, and recorder cleanup."""
+    return (
+        not completion
+        and controller.state == "idle"
+        and recorder._stream is None
+        and not recorder._backend_owned
+        and bool(expected_text)
+        and entry.get() == expected_text[-1]
+    )
+
+
+def _end_to_end_clipboard_cleanup(insertion: _TestInsertion) -> Outcome | None:
+    """Return a bounded failure if the owned clipboard cannot be cleared."""
+    if insertion.sequence_number is None:
+        return Outcome(FAIL, LIVE, REASON_CHECK_FAILED)
+    if not _clear_owned_clipboard(insertion.sequence_number):
+        return Outcome(BLOCKED, LIVE, REASON_CLIPBOARD_CHANGED)
+    return None
 
 
 def _live_indicator_overlay() -> Outcome:
@@ -887,13 +1179,19 @@ SCENARIOS: tuple[Scenario, ...] = (
     ),
     Scenario(
         name="clipboard-paste-roundtrip",
-        requires=LIVE_REQUIRES,
+        requires=LIVE_REQUIRES + ("clipboard_empty",),
         run=lambda workspace: _live_clipboard_paste_roundtrip(),
     ),
     Scenario(
         name="live-end-to-end",
-        requires=LIVE_REQUIRES,
-        run=lambda workspace: Outcome(BLOCKED, LIVE, REASON_E2E_UNAVAILABLE),
+        requires=LIVE_REQUIRES
+        + (
+            "assets_verified",
+            "clipboard_empty",
+            "microphone_opt_in",
+            "microphone_ready",
+        ),
+        run=_live_end_to_end,
     ),
     Scenario(
         name="indicator-overlay",
@@ -915,8 +1213,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Opt in to owned-window side effects on an unlocked interactive desktop.",
     )
+    parser.add_argument(
+        "--confirm-empty-clipboard",
+        action="store_true",
+        help="Confirm the clipboard is disposable and empty before clipboard tests.",
+    )
+    parser.add_argument(
+        "--confirm-microphone",
+        action="store_true",
+        help="Opt in to recording five seconds of live microphone audio.",
+    )
     args = parser.parse_args(argv)
     probes = build_probes()
+    probes = {
+        **probes,
+        "clipboard_empty": lambda: (
+            args.confirm_empty_clipboard and _clipboard_is_empty()
+        ),
+        "microphone_opt_in": lambda: args.confirm_microphone,
+    }
     results = run_verification(
         SCENARIOS,
         probes,

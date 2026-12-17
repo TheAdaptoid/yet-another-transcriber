@@ -23,9 +23,11 @@ is not the chosen environment; unit tests alone do not validate OS integration.
   prerequisites rather than treating them as success.
 - Do not send Enter or paste into a window other than the owned test target.
   Preserve the application's existing focus guards and VAD requirements.
-- Clipboard restoration must not clobber clipboard changes made by the user
-  during a test. If all original formats cannot be preserved safely, block
-  clipboard-mutating scenarios rather than discarding clipboard contents.
+- Clipboard mutation requires an explicit empty-clipboard confirmation and a
+  verified empty clipboard before each scenario. After paste, clear only the
+  test's Unicode payload while holding the clipboard lock and only when its
+  sequence number still matches the test write. If a concurrent change occurs,
+  leave it untouched and report blocked.
 - Do not capture or log private speech, transcripts, window titles, clipboard
   contents, or audio. Use synthetic test content and delete owned temporary
   files; do not modify or delete unrelated user files.
@@ -43,10 +45,12 @@ paste after submission, and logging privacy. Tests for #28 cover post-start
 failure cleanup and source-appropriate error reporting. Preserve tests of
 normal start, capture, stop, and shutdown.
 
-Until a safe, controllable live microphone/VAD/recognizer flow and atomic
-preservation of arbitrary clipboard formats exist, report live end-to-end and
-clipboard mutation as blocked. Do not label injected-recorder cases as live
-microphone coverage.
+The live end-to-end scenario requires explicit microphone opt-in, verified
+local assets, an available selected/default microphone format, and an
+empty-clipboard confirmation. It prompts for a five-second synthetic phrase,
+uses the production recorder, recognizer, VAD, target guard, and insertion
+path, and deletes only owned audio. Do not label injected-recorder cases as
+live microphone coverage.
 
 ## Delivery
 

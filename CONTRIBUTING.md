@@ -71,11 +71,30 @@ Interactive scenarios need explicit opt-in on an unlocked interactive desktop:
 uv run python scripts/windows_verification.py --confirm-interactive
 ```
 
+The clipboard roundtrip needs a disposable, empty clipboard. Clear it yourself
+before adding `--confirm-empty-clipboard`; the harness verifies it is empty
+before each test. It clears only its own Unicode test text, while holding the
+clipboard lock and only when the clipboard sequence still matches its write.
+If another process changes the clipboard, the harness leaves it untouched and
+reports the test as blocked.
+
+The live end-to-end scenario also needs verified local assets and
+an available selected/default microphone. The read-only format check runs
+before recording. Add `--confirm-microphone` to opt in. It displays a
+five-second prompt to speak
+“YAT verification phrase,” uses the real recorder and pinned local VAD
+recognizer, and pastes only into its owned field. It closes the recorder and
+removes owned temporary audio even when recognition or insertion fails:
+
+```powershell
+uv run python scripts/windows_verification.py --confirm-interactive --confirm-empty-clipboard --confirm-microphone
+```
+
 Each scenario reports pass, fail, or blocked and whether it ran live or with
 fault injection. A missing prerequisite is blocked, never passed; the report
-names what is needed to run the scenario. The harness never stops a running
+names what is needed to run the scenario. The harness does not stop a running
 instance, pastes outside its owned test target, or discards clipboard contents
-it cannot fully restore. It deletes only files it created under
+it does not own. It deletes only files it created under
 `%USERPROFILE%\.yat\tmp`, and reports withhold transcripts, window titles,
 clipboard contents, audio, and raw exception details. Record in the pull
 request which scenarios were live and which were fault-injected. The command
