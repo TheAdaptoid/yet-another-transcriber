@@ -6,8 +6,10 @@ import argparse
 import ctypes
 import json
 import os
+import queue
 import re
 import shutil
+import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -936,14 +938,22 @@ def _focus_still_matches(
     )
 
 
-def _focused_window(root) -> int:
-    """Return the Tk root owning the current keyboard focus, or zero."""
+def _focused_window(root, focused_entry: int | None = None) -> int:
+    """Return the exact focused entry only when it belongs to the owned root."""
     try:
         user32 = ctypes.windll.user32
+        user32.GetFocus.restype = wintypes.HWND
+        user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        user32.GetAncestor.restype = wintypes.HWND
         focus = int(user32.GetFocus() or 0)
         if not focus:
             return 0
-        return int(user32.GetAncestor(focus, 2) or focus)
+        owner = int(root.winfo_id())
+        if int(user32.GetAncestor(focus, 2) or focus) != owner:
+            return 0
+        if focused_entry is not None and focus != focused_entry:
+            return 0
+        return focus
     except Exception:
         return 0
 
@@ -961,9 +971,10 @@ def _live_owned_window_focus() -> Outcome:
         entry.focus_set()
         root.update()
         owner = int(root.winfo_id())
+        entry_hwnd = int(entry.winfo_id())
 
         def focused() -> int:
-            return _focused_window(root)
+            return _focused_window(root, entry_hwnd)
 
         captured = _matching_capture(owner, focused_hwnd=focused)
         if captured is None or captured.target is None:
@@ -1031,7 +1042,7 @@ def _live_clipboard_paste_roundtrip() -> Outcome:
     return outcome
 
 
-def _live_end_to_end(workspace: OwnedWorkspace) -> Outcome:
+def _live_end_to_end(workspace: OwnedWorkspace) -> Outcome:  # noqa: C901
     """Record a prompted phrase, run pinned local VAD recognition, and paste."""
     import tkinter as tk
 
@@ -1039,84 +1050,149 @@ def _live_end_to_end(workspace: OwnedWorkspace) -> Outcome:
 
     if not _clipboard_is_empty():
         return Outcome(BLOCKED, LIVE, REASON_CLIPBOARD_NOT_EMPTY)
-    tree = workspace.new_tree()
-    paths = replace(Paths.for_home(Path(os.environ["USERPROFILE"])), tmp=tree / "tmp")
-    logger = _RecordingLogger()
-    recorder = Recorder()
-    recognizer = Recognizer(cast(Logger, logger))
     root = tk.Tk()
-    entry = tk.Entry(root, width=48)
-    entry.pack(padx=16, pady=8)
-    prompt = tk.Label(
-        root,
-        text="Speak “YAT verification phrase” when recording starts (5 seconds).",
-    )
-    prompt.pack(padx=16, pady=8)
-    root.update()
-    entry.focus_force()
-    entry.focus_set()
-    root.update()
-    owner = int(root.winfo_id())
-    insertion = _TestInsertion(owner)
+    recognizer = None
+    controller = None
+    logger = _RecordingLogger()
+    insertion = None
+    entry = None
     completion: list[tuple[str, str | None]] = []
     expected_text: list[str] = []
+    messages: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
+    timed_out = [False]
 
     def show_state(state, shown=None):
         del shown
-        if state == "idle":
+        if state in {
+            "idle",
+            "error",
+            "copy",
+            "copy_focus",
+            "copy_input",
+            "copy_clipboard",
+            "copy_failed",
+        }:
+            completion.append((state, None))
             root.after_idle(root.quit)
-        elif state == "error":
-            completion.append(("error", None))
-            root.after_idle(root.quit)
+
+    def drain_messages():
+        while True:
+            try:
+                callback = messages.get_nowait()
+            except queue.Empty:
+                break
+            callback()
+        if root.winfo_exists():
+            root.after(20, drain_messages)
 
     def paste(text, **kwargs):
         expected_text.append(safe_text(text))
+        if insertion is None:
+            return PasteOutcome.CLIPBOARD_FAILED
         return paste_text_result(text, api=insertion, **kwargs)
 
-    controller = SessionController(
-        paths=paths,
-        logger=logger,
-        recorder=recorder,
-        recognizer=recognizer,
-        show_state=show_state,
-        schedule=lambda seconds, fn: root.after(int(seconds * 1000), fn),
-        worker=lambda job: job(),
-        post=lambda fn: fn(),
-        paste=paste,
-        copy=lambda text: ClipboardOutcome.FAILED,
-    )
     try:
+        tree = workspace.new_tree()
+        paths = replace(
+            Paths.for_home(Path(os.environ["USERPROFILE"])), tmp=tree / "tmp"
+        )
+        recorder = Recorder()
+        recognizer = Recognizer(cast(Logger, logger))
+        entry = tk.Entry(root, width=48)
+        entry.pack(padx=16, pady=8)
+        prompt = tk.Label(
+            root,
+            text="Speak “YAT verification phrase” when recording starts (5 seconds).",
+        )
+        prompt.pack(padx=16, pady=8)
+        root.update()
+        entry.focus_force()
+        entry.focus_set()
+        root.update()
+        owner = int(root.winfo_id())
+        entry_hwnd = int(entry.winfo_id())
+
+        def focused():
+            return _focused_window(root, entry_hwnd)
+
+        def capture_owned():
+            return _matching_capture(owner, focused_hwnd=focused)
+
+        def focused_target(target):
+            return (
+                TargetOutcome.MATCH
+                if _focus_still_matches(target, owner, focused)
+                else TargetOutcome.CHANGED
+            )
+
+        insertion = _TestInsertion(owner)
+        controller = SessionController(
+            paths=paths,
+            logger=logger,
+            recorder=recorder,
+            recognizer=recognizer,
+            show_state=show_state,
+            schedule=lambda seconds, fn: root.after(int(seconds * 1000), fn),
+            worker=lambda job: threading.Thread(target=job, daemon=True).start(),
+            post=messages.put,
+            capture=capture_owned,
+            focused=focused_target,
+            paste=paste,
+            copy=lambda text: ClipboardOutcome.FAILED,
+        )
+
+        def timeout():
+            if controller is not None and controller.state != "idle":
+                timed_out[0] = True
+                completion.append(("timeout", None))
+                root.quit()
+
+        root.after(20, drain_messages)
         root.after(750, controller.on_hotkey)
         root.after(5750, controller.on_hotkey)
+        root.after(45000, timeout)
         root.mainloop()
-        if not _end_to_end_completed(
-            completion, controller, recorder, expected_text, entry
-        ):
-            return Outcome(FAIL, LIVE, REASON_CHECK_FAILED)
-        cleanup = _end_to_end_clipboard_cleanup(insertion)
-        if cleanup is not None:
-            return cleanup
-        return Outcome(PASS, LIVE)
+        outcome = (
+            Outcome(FAIL, LIVE, REASON_CHECK_FAILED)
+            if timed_out[0]
+            or not _end_to_end_completed(
+                completion, controller, recorder, expected_text, entry
+            )
+            else Outcome(PASS, LIVE)
+        )
     except RecognitionError:
-        return Outcome(FAIL, LIVE, REASON_CHECK_FAILED)
+        outcome = Outcome(FAIL, LIVE, REASON_CHECK_FAILED)
+    except Exception:
+        outcome = Outcome(FAIL, LIVE, REASON_CHECK_FAILED)
     finally:
+        cleanup = None
         try:
-            controller.close()
+            if controller is not None:
+                controller.close()
         finally:
             try:
-                recognizer.close()
+                if recognizer is not None:
+                    recognizer.close()
             finally:
+                cleanup = (
+                    _end_to_end_clipboard_cleanup(insertion)
+                    if insertion is not None
+                    else None
+                )
                 _close_logs(logger)
                 try:
                     root.destroy()
                 except tk.TclError:
                     pass
+    if cleanup is not None:
+        return cleanup
+    return outcome
 
 
 def _end_to_end_completed(completion, controller, recorder, expected_text, entry):
     """Check recognition, insertion, idle state, and recorder cleanup."""
     return (
-        not completion
+        completion[-1:] == [("idle", None)]
         and controller.state == "idle"
         and recorder._stream is None
         and not recorder._backend_owned
@@ -1128,7 +1204,7 @@ def _end_to_end_completed(completion, controller, recorder, expected_text, entry
 def _end_to_end_clipboard_cleanup(insertion: _TestInsertion) -> Outcome | None:
     """Return a bounded failure if the owned clipboard cannot be cleared."""
     if insertion.sequence_number is None:
-        return Outcome(FAIL, LIVE, REASON_CHECK_FAILED)
+        return None
     if not _clear_owned_clipboard(insertion.sequence_number):
         return Outcome(BLOCKED, LIVE, REASON_CLIPBOARD_CHANGED)
     return None

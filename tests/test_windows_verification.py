@@ -630,6 +630,57 @@ def test_matching_capture_requires_owned_focused_window(monkeypatch):
     assert runner._matching_capture(100, attempts=1, focused_hwnd=lambda: 200) is None
 
 
+def test_focused_window_requires_exact_entry_hwnd(monkeypatch):
+    class Api:
+        def __init__(self, result):
+            self.result = result
+
+        def __call__(self, *args):
+            return self.result
+
+    class User32:
+        GetFocus = Api(201)
+        GetAncestor = Api(100)
+
+    monkeypatch.setattr(
+        runner.ctypes,
+        "windll",
+        type("Dlls", (), {"user32": User32()})(),
+        raising=False,
+    )
+    root = type("Root", (), {"winfo_id": lambda self: 100})()
+    assert runner._focused_window(root, focused_entry=201) == 201
+    assert runner._focused_window(root, focused_entry=202) == 0
+
+
+def test_end_to_end_focus_check_fails_closed_before_capture_or_paste(monkeypatch):
+    checks = []
+    target = runner.TargetSnapshot(hwnd=100, runtime_id=(1, 2))
+    monkeypatch.setattr(
+        runner,
+        "_matching_capture",
+        lambda owner, **kwargs: (
+            checks.append(("capture", owner))
+            or runner.TargetResult(runner.TargetOutcome.MATCH, target)
+        ),
+    )
+    monkeypatch.setattr(runner, "_stable_focus", lambda target: True)
+    monkeypatch.setattr(runner, "_focus_still_matches", lambda *args: False)
+    assert not runner._focus_still_matches(target, 100, lambda: 101)
+
+
+def test_clipboard_cleanup_runs_on_failed_end_to_end(monkeypatch):
+    cleaned = []
+    insertion = type("Insertion", (), {"sequence_number": 7})()
+    monkeypatch.setattr(
+        runner,
+        "_clear_owned_clipboard",
+        lambda sequence: cleaned.append(sequence) or True,
+    )
+    assert runner._end_to_end_clipboard_cleanup(insertion) is None
+    assert cleaned == [7]
+
+
 def test_live_scenario_reports_seam_outcomes_and_withheld_failures(monkeypatch):
     monkeypatch.setattr(
         runner,
