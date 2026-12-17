@@ -363,6 +363,9 @@ def test_live_child_uses_job_and_reports_completed_result(monkeypatch, tmp_path)
         def is_alive(self):
             return False
 
+        def terminate(self):
+            events.append("child-terminate")
+
         def close(self):
             events.append("close")
 
@@ -380,6 +383,9 @@ def test_live_child_uses_job_and_reports_completed_result(monkeypatch, tmp_path)
         def Queue(self):
             return Results()
 
+        def Event(self):
+            return type("Gate", (), {"set": lambda self: events.append("assigned")})()
+
         def Process(self, **kwargs):
             return Child()
 
@@ -393,18 +399,57 @@ def test_live_child_uses_job_and_reports_completed_result(monkeypatch, tmp_path)
         def terminate(self):
             events.append("terminate")
 
+        def wait_empty(self, timeout):
+            events.append(("wait-empty", timeout))
+            return True
+
         def close(self):
             events.append("job-close")
 
     monkeypatch.setattr(runner.multiprocessing, "get_context", lambda mode: Context())
     monkeypatch.setattr(runner, "_WindowsJob", Job)
-    result = runner._live_end_to_end(runner.OwnedWorkspace(tmp_path))
+    workspace = runner.OwnedWorkspace(tmp_path)
+    result = runner._live_end_to_end(workspace)
     assert result == runner.Outcome(
         runner.PASS, runner.LIVE, runner.REASON_CLIPBOARD_RESIDUE
     )
     assert events[0] == "start"
     assert ("join", 60) in events
     assert "terminate" not in events
+    workspace.cleanup()
+    assert list(tmp_path.glob("yat-verify-*")) == []
+
+
+def test_live_child_waits_for_parent_assignment_before_worker(monkeypatch, tmp_path):
+    started = []
+
+    class Gate:
+        def wait(self):
+            started.append("wait")
+
+    monkeypatch.setattr(
+        runner,
+        "_live_end_to_end_worker",
+        lambda workspace: (
+            started.append("worker") or runner.Outcome(runner.PASS, runner.LIVE)
+        ),
+    )
+    results = type("Results", (), {"put": lambda self, value: started.append("put")})()
+    runner._live_end_to_end_child(str(tmp_path), results, Gate())
+    assert started == ["wait", "worker", "put"]
+
+
+def test_claim_clipboard_allows_nonempty_clipboard_after_consent():
+    writes = []
+    assert runner._claim_empty_clipboard(
+        17,
+        sequence_number=lambda: 17,
+        open_clipboard=lambda: True,
+        clipboard_formats=lambda: [1, 13],
+        write_payload=lambda: writes.append(True) or True,
+        close_clipboard=lambda: None,
+    )
+    assert writes == [True]
 
 
 def test_unterminated_live_child_preserves_owned_audio(monkeypatch, tmp_path):  # noqa: C901
@@ -431,6 +476,9 @@ def test_unterminated_live_child_preserves_owned_audio(monkeypatch, tmp_path):  
         def Queue(self):
             return type("Queue", (), {"close": lambda self: None})()
 
+        def Event(self):
+            return type("Gate", (), {"set": lambda self: None})()
+
         def Process(self, **kwargs):
             return Child()
 
@@ -444,6 +492,9 @@ def test_unterminated_live_child_preserves_owned_audio(monkeypatch, tmp_path):  
         def terminate(self):
             pass
 
+        def wait_empty(self, timeout):
+            return False
+
         def close(self):
             pass
 
@@ -453,6 +504,59 @@ def test_unterminated_live_child_preserves_owned_audio(monkeypatch, tmp_path):  
     assert outcome.status == runner.BLOCKED
     workspace.cleanup()
     assert list(tmp_path.glob("yat-verify-*"))
+
+
+def test_crashed_live_child_reports_possible_clipboard_residue(  # noqa: C901
+    monkeypatch, tmp_path
+):
+    class Child:
+        exitcode = 1
+        _handle = 123
+
+        def start(self):
+            pass
+
+        def join(self, timeout):
+            pass
+
+        def is_alive(self):
+            return False
+
+        def close(self):
+            pass
+
+    class Results:
+        def empty(self):
+            return True
+
+        def close(self):
+            pass
+
+    class Context:
+        def Queue(self):
+            return Results()
+
+        def Event(self):
+            return type("Gate", (), {"set": lambda self: None})()
+
+        def Process(self, **kwargs):
+            return Child()
+
+    class Job:
+        def assign(self, handle):
+            pass
+
+        def wait_empty(self, timeout):
+            return True
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(runner.multiprocessing, "get_context", lambda mode: Context())
+    monkeypatch.setattr(runner, "_WindowsJob", Job)
+    outcome = runner._live_end_to_end(runner.OwnedWorkspace(tmp_path))
+    assert outcome.status == runner.FAIL
+    assert outcome.reason == runner.REASON_CLIPBOARD_FAILURE
 
 
 def test_results_only_use_allowed_statuses_modes_and_blocked_means_no_run():
@@ -679,7 +783,7 @@ def test_clipboard_cleanup_is_locked_and_end_to_end_requires_explicit_mic_opt_in
     assert closed == [True, True]
 
     writes = []
-    for sequence, formats in ((18, []), (17, [13])):
+    for sequence, formats in ((18, []),):
         result = runner._claim_empty_clipboard(
             17,
             sequence_number=lambda sequence=sequence: sequence,

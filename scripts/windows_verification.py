@@ -70,6 +70,9 @@ REASON_CLIPBOARD_NOT_EMPTY = (
 )
 REASON_CLIPBOARD_CHANGED = "clipboard changed during the test; it was left untouched"
 REASON_CLIPBOARD_RESIDUE = "clipboard may contain the synthetic test transcript"
+REASON_CLIPBOARD_FAILURE = (
+    "scenario failed; clipboard may contain the synthetic test transcript"
+)
 REASON_CLIPBOARD_OPT_IN = "clipboard mutation requires --confirm-clipboard-mutation"
 REASON_MICROPHONE_OPT_IN = "microphone use requires --confirm-microphone"
 REASON_MICROPHONE_UNAVAILABLE = (
@@ -79,7 +82,10 @@ REASON_PROBE_UNAVAILABLE = "prerequisite check is unavailable"
 REASON_SCENARIO_ERROR = "scenario raised an unexpected error; details withheld"
 REASON_INVALID_RESULT = "scenario produced an invalid result"
 REASON_CHECK_FAILED = "scenario invariant check failed; details withheld"
-REASON_LIFECYCLE_UNSAFE = "safe bounded worker termination is unavailable"
+REASON_LIFECYCLE_UNSAFE = (
+    "safe worker termination is unconfirmed; "
+    "clipboard may contain the synthetic transcript"
+)
 # Synthetic payloads prove the flows without ever carrying private content.
 SYNTHETIC_TEXT = "synthetic verification phrase"
 FAKE_SECRET = "fake-secret transcript words"
@@ -111,6 +117,7 @@ REASONS = frozenset(
         REASON_CLIPBOARD_NOT_EMPTY,
         REASON_CLIPBOARD_CHANGED,
         REASON_CLIPBOARD_RESIDUE,
+        REASON_CLIPBOARD_FAILURE,
         REASON_CLIPBOARD_OPT_IN,
         REASON_MICROPHONE_OPT_IN,
         REASON_MICROPHONE_UNAVAILABLE,
@@ -858,11 +865,11 @@ def _claim_empty_clipboard(
     write_payload: Callable[[], bool],
     close_clipboard: Callable[[], None],
 ) -> bool:
-    """Write only into an unchanged empty clipboard while holding its lock."""
+    """Write only into an unchanged clipboard after explicit mutation consent."""
     if not open_clipboard():
         return False
     try:
-        if sequence_number() != expected_sequence or clipboard_formats():
+        if sequence_number() != expected_sequence:
             return False
         return write_payload()
     finally:
@@ -888,7 +895,7 @@ def _clear_owned_clipboard(expected_sequence: int) -> bool:
 
 
 class _TestInsertion(WindowsInsertion):
-    """Claim an empty clipboard atomically and capture the owned write."""
+    """Replace the clipboard only after explicit mutation consent."""
 
     def __init__(self, owner: int):
         super().__init__(owner)
@@ -1261,23 +1268,84 @@ class _WindowsJob:
         if os.name != "nt":
             raise OSError("Windows Job Objects are required")
         self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
         self.kernel.CreateJobObjectW.restype = wintypes.HANDLE
-        self.handle = self.kernel.CreateJobObjectW(None, None)
-        if not self.handle:
-            raise ctypes.WinError(ctypes.get_last_error())
-
-    def assign(self, process_handle: int) -> None:
+        self.kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        self.kernel.CloseHandle.restype = wintypes.BOOL
         self.kernel.AssignProcessToJobObject.argtypes = [
             wintypes.HANDLE,
             wintypes.HANDLE,
         ]
+        self.kernel.AssignProcessToJobObject.restype = wintypes.BOOL
+        self.kernel.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        self.kernel.TerminateJobObject.restype = wintypes.BOOL
+        self.kernel.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        self.kernel.SetInformationJobObject.restype = wintypes.BOOL
+        self.handle = self.kernel.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+
+        class BasicLimit(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_longlong),
+                ("PerJobUserTimeLimit", ctypes.c_longlong),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class IoCounters(ctypes.Structure):
+            _fields_ = [
+                (name, ctypes.c_ulonglong)
+                for name in (
+                    "ReadOperationCount",
+                    "WriteOperationCount",
+                    "OtherOperationCount",
+                    "ReadTransferCount",
+                    "WriteTransferCount",
+                    "OtherTransferCount",
+                )
+            ]
+
+        class ExtendedLimit(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", BasicLimit),
+                ("IoInfo", IoCounters),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        limits = ExtendedLimit()
+        limits.BasicLimitInformation.LimitFlags = 0x00002000  # KILL_ON_JOB_CLOSE
+        if not self.kernel.SetInformationJobObject(
+            self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)
+        ):
+            self.close()
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def assign(self, process_handle: int) -> None:
         if not self.kernel.AssignProcessToJobObject(self.handle, process_handle):
             raise ctypes.WinError(ctypes.get_last_error())
 
     def terminate(self) -> None:
-        self.kernel.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
         if not self.kernel.TerminateJobObject(self.handle, 1):
             raise ctypes.WinError(ctypes.get_last_error())
+
+    def wait_empty(self, timeout: float) -> bool:
+        self.kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        self.kernel.WaitForSingleObject.restype = wintypes.DWORD
+        return self.kernel.WaitForSingleObject(self.handle, int(timeout * 1000)) == 0
 
     def close(self) -> None:
         if self.handle:
@@ -1285,8 +1353,9 @@ class _WindowsJob:
             self.handle = None
 
 
-def _live_end_to_end_child(root: str, result_queue) -> None:
+def _live_end_to_end_child(root: str, result_queue, assigned) -> None:
     """Run the live scenario in an isolated child process."""
+    assigned.wait()
     try:
         result = _live_end_to_end_worker(OwnedWorkspace(Path(root)))
         result_queue.put((result.status, result.mode, result.reason))
@@ -1294,40 +1363,59 @@ def _live_end_to_end_child(root: str, result_queue) -> None:
         result_queue.put((FAIL, LIVE, REASON_CHECK_FAILED))
 
 
-def _live_end_to_end(workspace: OwnedWorkspace) -> Outcome:
+def _live_end_to_end(workspace: OwnedWorkspace) -> Outcome:  # noqa: C901
     """Bound the live scenario and kill its complete process tree on timeout."""
     context = multiprocessing.get_context("spawn")
     results = context.Queue()
+    assigned = context.Event()
+    tree = workspace.new_tree()
     process = context.Process(
-        target=_live_end_to_end_child, args=(str(workspace.root), results)
+        target=_live_end_to_end_child, args=(str(tree), results, assigned)
     )
     job = _WindowsJob()
     started = False
+    assigned_to_job = False
     try:
         process.start()
         started = True
         job.assign(cast(int, getattr(process, "_handle")))
+        assigned_to_job = True
+        assigned.set()
         process.join(60)
         if process.is_alive():
             job.terminate()
             process.join(10)
-            if process.is_alive():
+            if process.is_alive() or not job.wait_empty(10):
                 workspace.cleanup_safe = False
                 return Outcome(BLOCKED, LIVE, REASON_LIFECYCLE_UNSAFE)
-            return Outcome(FAIL, LIVE, REASON_CHECK_FAILED)
+            return Outcome(FAIL, LIVE, REASON_CLIPBOARD_FAILURE)
+        if not job.wait_empty(10):
+            workspace.cleanup_safe = False
+            return Outcome(BLOCKED, LIVE, REASON_LIFECYCLE_UNSAFE)
         if process.exitcode != 0 or results.empty():
-            return Outcome(FAIL, LIVE, REASON_CHECK_FAILED)
+            return Outcome(FAIL, LIVE, REASON_CLIPBOARD_FAILURE)
         status, mode, reason = results.get_nowait()
-        return Outcome(status, mode, reason)
+        if status == PASS:
+            return Outcome(status, mode, REASON_CLIPBOARD_RESIDUE)
+        return Outcome(status, mode, REASON_CLIPBOARD_FAILURE)
     except Exception:
-        if started and process.is_alive():
+        if started and process.is_alive() and not assigned_to_job:
+            process.terminate()
+            process.join(10)
+            if process.is_alive():
+                workspace.cleanup_safe = False
+        elif started and process.is_alive():
             try:
                 job.terminate()
             finally:
                 process.join(10)
-                if process.is_alive():
+                if process.is_alive() or not job.wait_empty(10):
                     workspace.cleanup_safe = False
-        return Outcome(BLOCKED, LIVE, REASON_LIFECYCLE_UNSAFE)
+        elif started and not job.wait_empty(10):
+            workspace.cleanup_safe = False
+        if not workspace.cleanup_safe:
+            return Outcome(BLOCKED, LIVE, REASON_LIFECYCLE_UNSAFE)
+        return Outcome(FAIL, LIVE, REASON_CLIPBOARD_FAILURE)
     finally:
         job.close()
         if started:
