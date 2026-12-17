@@ -286,6 +286,35 @@ def test_one_raising_callback_does_not_wedge_the_drain_loop(tmp_path):
     assert "private state" not in logged
 
 
+def test_failing_log_handler_does_not_leak_callback_exception(tmp_path, capsys):
+    paths = Paths.for_home(tmp_path)
+    paths.tmp.mkdir(parents=True)
+    app = runtime.Runtime(
+        paths=paths,
+        indicator=Indicator(adapter=Overlay()),
+        listener=FakeListener(),
+        loop=FakeLoop(),
+        assets_ok=lambda paths: True,
+        recorder=FakeRecorder(),
+    )
+    assert app.start()
+
+    def boom_rollover(record):
+        raise OSError("disk full")
+
+    app.logger.handlers[0].shouldRollover = boom_rollover
+
+    def boom():
+        raise RuntimeError("callback touched private state")
+
+    ran = []
+    app.queue.put(boom)
+    app.queue.put(lambda: ran.append("later"))
+    app.drain()
+    assert ran == ["later"]  # The drain loop keeps running after a log failure.
+    assert "private state" not in capsys.readouterr().err
+
+
 def test_drain_before_start_does_not_raise(tmp_path):
     app = runtime.Runtime(
         paths=Paths.for_home(tmp_path),

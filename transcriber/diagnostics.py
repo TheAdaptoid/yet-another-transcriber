@@ -63,6 +63,17 @@ _EVENTS = {
 }
 
 
+class _QuietRotatingFileHandler(RotatingFileHandler):
+    """Rotate without ever printing a failure traceback."""
+
+    def handleError(self, record: logging.LogRecord) -> None:
+        # Logging runs inside except blocks that hold private transcript or
+        # recognizer exceptions. The default handler prints the active
+        # exception's traceback to stderr, which can leak private text; drop
+        # failed records silently instead of reporting them.
+        pass
+
+
 def make_logger(path: Path) -> logging.Logger:
     """Create a five-file rotating JSON-lines logger."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -70,7 +81,7 @@ def make_logger(path: Path) -> logging.Logger:
     logger.setLevel(logging.INFO)
     logger.propagate = False
     if not logger.handlers:
-        handler = RotatingFileHandler(
+        handler = _QuietRotatingFileHandler(
             path, maxBytes=5 * 1024 * 1024, backupCount=4, encoding="utf-8"
         )
         handler.setFormatter(logging.Formatter("%(message)s"))

@@ -407,3 +407,25 @@ def test_exception_before_clipboard_submission_preserves_sanitized_text(tmp_path
     assert pastes == []  # No second automatic paste after a possible submission.
     assert copies == ["first second"]
     assert states[-1] == ("copy", "first second")
+
+
+def test_controller_recovery_logging_failure_does_not_leak_exception_text(
+    tmp_path, capsys
+):
+    ctl, _, _, _, _, work, ui, _, _, _ = setup_controller(tmp_path)
+
+    def fail_paste(text, **kwargs):
+        raise RuntimeError("private words")
+
+    ctl.paste = fail_paste
+
+    def boom_rollover(record):
+        raise OSError("disk full")
+
+    ctl.logger.handlers[0].shouldRollover = boom_rollover
+
+    ctl.on_hotkey()
+    ctl.on_hotkey()
+    finish_work(work, ui)
+
+    assert "private words" not in capsys.readouterr().err
