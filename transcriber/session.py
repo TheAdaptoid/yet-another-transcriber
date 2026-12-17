@@ -304,7 +304,7 @@ class SessionController:
             focus = self._initial_focus(target)
             valid = _focus_matches(focus)
             output = safe_text(text)
-            success = False
+            submitted = False
             result = None
             if valid and target is not None and output:
                 started = self.clock()
@@ -325,11 +325,13 @@ class SessionController:
                         duration_ms=duration,
                     ),
                 )
+                # Record submission before the reporting calls below can fail:
+                # offering a copy afterwards would invite a duplicate paste.
+                submitted = result is True or result == PasteOutcome.INPUT_SUBMITTED
                 self._log_final_focus(final_focus)
-                success = result is True or result == PasteOutcome.INPUT_SUBMITTED
                 self._log_paste_result(result)
                 self._event("paste", started)
-            if success:
+            if submitted:
                 self._event("stop_to_input_submission", self.stop_time)
                 self.state = "idle"
                 self.show_state("idle", None)
@@ -362,12 +364,24 @@ class SessionController:
                     copy_state = "copy_failed"
                 self.show_state(copy_state, output)
         except Exception:
-            # Reset state before reporting so a failed callback cannot wedge the
-            # controller; log only allowlisted values, never exception text. The
-            # submission may already have happened, so recover by copying the
-            # sanitized result instead of pasting it again.
-            self.state = "idle"
-            log_event(self.logger, self.session_id, "error", error_category="unknown")
+            self._report_failure(submitted, text)
+
+    def _report_failure(self, submitted: bool, text: str | None):
+        """Go idle after a failed insertion without offering a duplicate paste."""
+        # Reset state before reporting so a failed callback cannot wedge the
+        # controller; log only allowlisted values, never exception text. An
+        # already-submitted input must not be offered for copying again, so go
+        # idle without a fallback; unknown outcomes recover by copying.
+        self.state = "idle"
+        log_event(self.logger, self.session_id, "error", error_category="unknown")
+        if submitted:
+            try:
+                self.show_state("idle", None)
+            except Exception:
+                # The display cannot update after submission; stay idle silently
+                # rather than re-raising into a private context.
+                pass
+        else:
             self._recover_text(text)
 
     def _recover_text(self, text: str | None):

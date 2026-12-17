@@ -409,6 +409,49 @@ def test_exception_before_clipboard_submission_preserves_sanitized_text(tmp_path
     assert states[-1] == ("copy", "first second")
 
 
+@pytest.mark.parametrize("fail_on", ["paste_event", "idle_display"])
+def test_failure_after_input_submission_does_not_offer_duplicate_paste(
+    tmp_path, fail_on
+):
+    from transcriber.insertion import PasteOutcome
+
+    ctl, _, _, states, _, work, ui, pastes, copies, _ = setup_controller(tmp_path)
+    ctl.paste = lambda text, **kwargs: (
+        pastes.append(text)
+        or kwargs["on_clipboard"](0.1)
+        or PasteOutcome.INPUT_SUBMITTED
+    )
+    fired = []
+
+    def boom_event(event, started):
+        if event == "paste":
+            raise RuntimeError("boom")
+
+    def boom_show(state, text=None):
+        states.append((state, text))
+        if state == "idle" and not fired:
+            fired.append(True)
+            raise RuntimeError("boom")
+
+    if fail_on == "paste_event":
+        ctl._event = boom_event
+    else:
+        ctl.show_state = boom_show
+
+    ctl.on_hotkey()
+    ctl.on_hotkey()
+    finish_work(work, ui)
+
+    assert pastes == ["private words"]  # Submitted exactly once.
+    assert copies == []  # Offering a copy would invite a duplicate paste.
+    assert ctl.state == "idle"
+    assert states[-1] == ("idle", None)
+    assert not any(
+        state in {"copy", "copy_focus", "copy_input", "copy_clipboard", "copy_failed"}
+        for state, _ in states
+    )
+
+
 def test_controller_recovery_logging_failure_does_not_leak_exception_text(
     tmp_path, capsys
 ):
