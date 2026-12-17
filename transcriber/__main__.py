@@ -10,7 +10,7 @@ from pathlib import Path
 
 from transcriber.audio import Recorder, cleanup_temp_wavs
 from transcriber.config import VAD_SHA256, Paths
-from transcriber.diagnostics import make_logger
+from transcriber.diagnostics import log_event, make_logger
 from transcriber.hotkey import HotkeyListener
 from transcriber.indicator import Indicator
 from transcriber.insertion import WindowsInsertion, copy_text_result, paste_text_result
@@ -80,6 +80,7 @@ class Runtime:
         self.assets_ok = assets_ok
         self.recorder = recorder or Recorder()
         self.queue = queue.Queue()
+        self.logger = None
         self.controller = None
         self.closed = False
         self.start_error = "assets_or_hotkey"
@@ -87,7 +88,7 @@ class Runtime:
     def start(self):
         """Check assets, remove orphan audio, and register the shortcut."""
         cleanup_temp_wavs(self.paths.tmp)
-        logger = make_logger(self.paths.log)
+        self.logger = make_logger(self.paths.log)
         if not self.assets_ok(self.paths):
             self.start_error = "assets"
             self.indicator.show(
@@ -100,9 +101,9 @@ class Runtime:
 
         self.controller = SessionController(
             paths=self.paths,
-            logger=logger,
+            logger=self.logger,
             recorder=self.recorder,
-            recognizer=Recognizer(logger),
+            recognizer=Recognizer(self.logger),
             show_state=self.indicator.show,
             schedule=lambda seconds, fn: self.loop.after(int(seconds * 1000), fn),
             worker=lambda fn: threading.Thread(target=fn, daemon=True).start(),
@@ -131,7 +132,12 @@ class Runtime:
                 fn = self.queue.get_nowait()
             except queue.Empty:
                 break
-            fn()
+            try:
+                fn()
+            except Exception:
+                # Callbacks touch private transcript text; log the failure only.
+                if self.logger is not None:
+                    log_event(self.logger, "drain", "error", error_category="unknown")
         self.loop.after(50, self.drain)
 
     def shutdown(self):

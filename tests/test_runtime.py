@@ -256,6 +256,81 @@ def test_runtime_start_wires_queue_and_reports_registration_error(tmp_path):
     assert overlay.events[-1][1] == "error"
 
 
+def test_one_raising_callback_does_not_wedge_the_drain_loop(tmp_path):
+    paths = Paths.for_home(tmp_path)
+    paths.tmp.mkdir(parents=True)
+    loop = FakeLoop()
+    app = runtime.Runtime(
+        paths=paths,
+        indicator=Indicator(adapter=Overlay()),
+        listener=FakeListener(),
+        loop=loop,
+        assets_ok=lambda paths: True,
+        recorder=FakeRecorder(),
+    )
+    assert app.start()
+
+    ran = []
+
+    def boom():
+        raise RuntimeError("callback touched private state")
+
+    app.queue.put(boom)
+    app.queue.put(lambda: ran.append("later"))
+    app.drain()
+    assert ran == ["later"]
+    assert loop.calls[-1] == (50, app.drain)
+    logged = paths.log.read_text(encoding="utf-8")
+    assert '"session_id": "drain"' in logged
+    assert '"event": "error"' in logged
+    assert "private state" not in logged
+
+
+def test_failing_log_handler_does_not_leak_callback_exception(tmp_path, capsys):
+    paths = Paths.for_home(tmp_path)
+    paths.tmp.mkdir(parents=True)
+    app = runtime.Runtime(
+        paths=paths,
+        indicator=Indicator(adapter=Overlay()),
+        listener=FakeListener(),
+        loop=FakeLoop(),
+        assets_ok=lambda paths: True,
+        recorder=FakeRecorder(),
+    )
+    assert app.start()
+
+    def boom_rollover(record):
+        raise OSError("disk full")
+
+    app.logger.handlers[0].shouldRollover = boom_rollover
+
+    def boom():
+        raise RuntimeError("callback touched private state")
+
+    ran = []
+    app.queue.put(boom)
+    app.queue.put(lambda: ran.append("later"))
+    app.drain()
+    assert ran == ["later"]  # The drain loop keeps running after a log failure.
+    assert "private state" not in capsys.readouterr().err
+
+
+def test_drain_before_start_does_not_raise(tmp_path):
+    app = runtime.Runtime(
+        paths=Paths.for_home(tmp_path),
+        indicator=Indicator(adapter=Overlay()),
+        listener=FakeListener(),
+        loop=FakeLoop(),
+        assets_ok=lambda paths: True,
+    )
+
+    def boom():
+        raise RuntimeError("boom")
+
+    app.queue.put(boom)
+    app.drain()
+
+
 class FakeListener:
     def __init__(self, fail=False):
         self.fail = fail
@@ -272,8 +347,11 @@ class FakeListener:
 
 
 class FakeLoop:
+    def __init__(self):
+        self.calls = []
+
     def after(self, delay, callback):
-        pass
+        self.calls.append((delay, callback))
 
 
 class FakeRecorder:

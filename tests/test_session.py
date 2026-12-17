@@ -357,3 +357,142 @@ def test_old_queued_hotkey_is_invalidated_on_stop(tmp_path):
     queued.pop()()
     assert ctl.state == "idle"
     assert rec.starts == 1
+
+
+def test_failed_completion_callback_does_not_wedge_next_hotkey(tmp_path):
+    ctl, _, _, states, _, work, ui, _, _, paths = setup_controller(tmp_path)
+
+    def fail_paste(text, **kwargs):
+        raise RuntimeError("private words")
+
+    ctl.paste = fail_paste
+    ctl.on_hotkey()
+    ctl.on_hotkey()
+    work.pop(0)()
+    queued = []
+    try:
+        ui.pop(0)()  # Runtime.drain swallows callback failures.
+    except RuntimeError:
+        pass
+    assert ctl.state == "idle"
+    records = [json.loads(line) for line in paths.log.read_text().splitlines()]
+    assert any(
+        r["event"] == "error" and r.get("error_category") == "unknown" for r in records
+    )
+    assert "private words" not in paths.log.read_text()
+    ctl.enqueue_hotkey(queued.append)
+    queued.pop()()
+    assert ctl.state == "recording"
+
+
+def test_failed_initial_focus_does_not_wedge_next_hotkey(tmp_path):
+    ctl, _, _, states, _, work, ui, pastes, copies, _ = setup_controller(tmp_path)
+
+    def fail_initial_focus(target):
+        # An early raise must reach recovery with bound inputs instead of
+        # escaping as UnboundLocalError and wedging the controller.
+        raise RuntimeError("focus service unavailable")
+
+    ctl._initial_focus = fail_initial_focus
+    ctl.on_hotkey()
+    ctl.on_hotkey()
+    work.pop(0)()
+    ui.pop(0)()  # Completion must recover without raising.
+
+    assert ctl.state == "idle"
+    assert pastes == []  # Nothing submitted, so no paste was attempted.
+    assert copies == ["private words"]  # Recognized text stays selectable.
+    assert states[-1] == ("copy", "private words")
+    queued = []
+    ctl.enqueue_hotkey(queued.append)
+    queued.pop()()
+    assert ctl.state == "recording"
+
+
+def test_exception_before_clipboard_submission_preserves_sanitized_text(tmp_path):
+    ctl, _, recognizer, states, _, work, ui, pastes, copies, _ = setup_controller(
+        tmp_path
+    )
+    recognizer.text = "first\r\n\x1b[31msecond"
+
+    def fail_paste(text, **kwargs):
+        # Mirrors the runtime wrapper: insertion_api() raises before paste_text_result.
+        raise RuntimeError("clipboard owner unavailable")
+
+    ctl.paste = fail_paste
+    ctl.on_hotkey()
+    ctl.on_hotkey()
+    work.pop(0)()
+    try:
+        ui.pop(0)()  # Recovery must preserve the utterance instead of raising.
+    except RuntimeError:
+        pass
+    assert ctl.state == "idle"
+    assert pastes == []  # No second automatic paste after a possible submission.
+    assert copies == ["first second"]
+    assert states[-1] == ("copy", "first second")
+
+
+@pytest.mark.parametrize("fail_on", ["paste_event", "idle_display"])
+def test_failure_after_input_submission_does_not_offer_duplicate_paste(
+    tmp_path, fail_on
+):
+    from transcriber.insertion import PasteOutcome
+
+    ctl, _, _, states, _, work, ui, pastes, copies, _ = setup_controller(tmp_path)
+    ctl.paste = lambda text, **kwargs: (
+        pastes.append(text)
+        or kwargs["on_clipboard"](0.1)
+        or PasteOutcome.INPUT_SUBMITTED
+    )
+    fired = []
+
+    def boom_event(event, started):
+        if event == "paste":
+            raise RuntimeError("boom")
+
+    def boom_show(state, text=None):
+        states.append((state, text))
+        if state == "idle" and not fired:
+            fired.append(True)
+            raise RuntimeError("boom")
+
+    if fail_on == "paste_event":
+        ctl._event = boom_event
+    else:
+        ctl.show_state = boom_show
+
+    ctl.on_hotkey()
+    ctl.on_hotkey()
+    finish_work(work, ui)
+
+    assert pastes == ["private words"]  # Submitted exactly once.
+    assert copies == []  # Offering a copy would invite a duplicate paste.
+    assert ctl.state == "idle"
+    assert states[-1] == ("idle", None)
+    assert not any(
+        state in {"copy", "copy_focus", "copy_input", "copy_clipboard", "copy_failed"}
+        for state, _ in states
+    )
+
+
+def test_controller_recovery_logging_failure_does_not_leak_exception_text(
+    tmp_path, capsys
+):
+    ctl, _, _, _, _, work, ui, _, _, _ = setup_controller(tmp_path)
+
+    def fail_paste(text, **kwargs):
+        raise RuntimeError("private words")
+
+    ctl.paste = fail_paste
+
+    def boom_rollover(record):
+        raise OSError("disk full")
+
+    ctl.logger.handlers[0].shouldRollover = boom_rollover
+
+    ctl.on_hotkey()
+    ctl.on_hotkey()
+    finish_work(work, ui)
+
+    assert "private words" not in capsys.readouterr().err
