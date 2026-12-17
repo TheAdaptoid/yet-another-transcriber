@@ -83,3 +83,22 @@ git commit -m "Guard drain callbacks so one failure cannot wedge the queue"
 - [ ] Run `uv run ruff check .`, `uv run ruff format --check .`, `uv run ty check`, and `uv run pytest -q`. All must pass.
 - [ ] Push branch; create PR from `.github/pull_request_template.md`; note in the body that verification is fully automated (queue logic only, no manual Windows gate) and record untested live cases.
 - [ ] Comment on issue #20: fix ships here; the misleading `error:assets_or_hotkey` label stays out of scope because service.py parses those exact strings.
+
+## Review follow-up (2026-12-17)
+
+Reviewer feedback on PR #27 (`transcriber/__main__.py` drain guard): a failed
+completion callback can leave `SessionController.state = "inserting"` forever —
+`on_transcription_done` sets that state before `_initial_focus`, `paste`, and
+logging, the drain guard swallows any exception raised there, `enqueue_hotkey()`
+rejects every later press while busy, and `cancel()` ignores `"inserting"`, so
+dictation wedges until restart. Verified against `transcriber/session.py`; claim holds.
+
+### Task 3: Controller-safe recovery on failed insertion
+
+- [x] RED: `tests/test_session.py::test_failed_completion_callback_does_not_wedge_next_hotkey` — real `SessionController` driven hotkey → stop → worker completion whose paste raises; watched fail with `'inserting' == 'idle'`.
+- [x] GREEN: wrap the insertion window in `SessionController.on_transcription_done`; on exception reset `state = "idle"` first (so logging/display failures cannot re-wedge), log allowlisted `error` event (`error_category="unknown"`, real session id — never exception text), and show fixed message `"Text could not be inserted."`.
+- [x] Full checks: ruff, format, ty, pytest all green (146 tests).
+
+Design note: recovery lives in the controller because it owns the state machine;
+`Runtime.drain` stays a last-resort swallow for non-completion callbacks. The
+pre-insertion `"transcribing"` window remains cancel-recoverable by existing design.

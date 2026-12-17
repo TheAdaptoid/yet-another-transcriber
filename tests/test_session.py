@@ -357,3 +357,30 @@ def test_old_queued_hotkey_is_invalidated_on_stop(tmp_path):
     queued.pop()()
     assert ctl.state == "idle"
     assert rec.starts == 1
+
+
+def test_failed_completion_callback_does_not_wedge_next_hotkey(tmp_path):
+    ctl, _, _, states, _, work, ui, _, _, paths = setup_controller(tmp_path)
+
+    def fail_paste(text, **kwargs):
+        raise RuntimeError("private words")
+
+    ctl.paste = fail_paste
+    ctl.on_hotkey()
+    ctl.on_hotkey()
+    work.pop(0)()
+    queued = []
+    try:
+        ui.pop(0)()  # Runtime.drain swallows callback failures.
+    except RuntimeError:
+        pass
+    assert ctl.state == "idle"
+    assert states[-1] == ("error", "Text could not be inserted.")
+    records = [json.loads(line) for line in paths.log.read_text().splitlines()]
+    assert any(
+        r["event"] == "error" and r.get("error_category") == "unknown" for r in records
+    )
+    assert "private words" not in paths.log.read_text()
+    ctl.enqueue_hotkey(queued.append)
+    queued.pop()()
+    assert ctl.state == "recording"

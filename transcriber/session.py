@@ -299,65 +299,74 @@ class SessionController:
             model=self.paths.model.name,
         )
         self.state = "inserting"
-        target = self.target
-        focus = self._initial_focus(target)
-        valid = _focus_matches(focus)
-        output = safe_text(text)
-        success = False
-        result = None
-        if valid and target is not None and output:
-            started = self.clock()
-            final_focus = None
+        try:
+            target = self.target
+            focus = self._initial_focus(target)
+            valid = _focus_matches(focus)
+            output = safe_text(text)
+            success = False
+            result = None
+            if valid and target is not None and output:
+                started = self.clock()
+                final_focus = None
 
-            def guard():
-                nonlocal final_focus
-                final_focus = self._final_focus_guard(target)
-                return _focus_matches(final_focus)
+                def guard():
+                    nonlocal final_focus
+                    final_focus = self._final_focus_guard(target)
+                    return _focus_matches(final_focus)
 
-            result = self.paste(
-                output,
-                guard=guard,
-                on_clipboard=lambda duration: log_event(
+                result = self.paste(
+                    output,
+                    guard=guard,
+                    on_clipboard=lambda duration: log_event(
+                        self.logger,
+                        self.session_id,
+                        "clipboard_write",
+                        duration_ms=duration,
+                    ),
+                )
+                self._log_final_focus(final_focus)
+                success = result is True or result == PasteOutcome.INPUT_SUBMITTED
+                self._log_paste_result(result)
+                self._event("paste", started)
+            if success:
+                self._event("stop_to_input_submission", self.stop_time)
+                self.state = "idle"
+                self.show_state("idle", None)
+            else:
+                try:
+                    copy_result = self.copy(output)
+                    copied = (
+                        copy_result is True or copy_result == ClipboardOutcome.COPIED
+                    )
+                except Exception:
+                    copied = False
+                log_event(
                     self.logger,
                     self.session_id,
-                    "clipboard_write",
-                    duration_ms=duration,
-                ),
-            )
-            self._log_final_focus(final_focus)
-            success = result is True or result == PasteOutcome.INPUT_SUBMITTED
-            self._log_paste_result(result)
-            self._event("paste", started)
-        if success:
-            self._event("stop_to_input_submission", self.stop_time)
+                    "fallback",
+                    outcome="copy_succeeded" if copied else "copy_failed",
+                )
+                self.state = "idle"
+                copy_state = {
+                    PasteOutcome.CLIPBOARD_FAILED: "copy_clipboard",
+                    PasteOutcome.FOCUS_REJECTED: "copy_focus",
+                    PasteOutcome.INPUT_REJECTED: "copy_input",
+                }.get(
+                    result,
+                    "copy_focus"
+                    if isinstance(focus, TargetOutcome) and not valid
+                    else "copy",
+                )
+                if not copied:
+                    copy_state = "copy_failed"
+                self.show_state(copy_state, output)
+        except Exception:
+            # Reset state before reporting so a failed callback cannot wedge the
+            # controller; log only allowlisted values, never exception text.
             self.state = "idle"
-            self.show_state("idle", None)
-        else:
-            try:
-                copy_result = self.copy(output)
-                copied = copy_result is True or copy_result == ClipboardOutcome.COPIED
-            except Exception:
-                copied = False
-            log_event(
-                self.logger,
-                self.session_id,
-                "fallback",
-                outcome="copy_succeeded" if copied else "copy_failed",
-            )
-            self.state = "idle"
-            copy_state = {
-                PasteOutcome.CLIPBOARD_FAILED: "copy_clipboard",
-                PasteOutcome.FOCUS_REJECTED: "copy_focus",
-                PasteOutcome.INPUT_REJECTED: "copy_input",
-            }.get(
-                result,
-                "copy_focus"
-                if isinstance(focus, TargetOutcome) and not valid
-                else "copy",
-            )
-            if not copied:
-                copy_state = "copy_failed"
-            self.show_state(copy_state, output)
+            log_event(self.logger, self.session_id, "error", error_category="unknown")
+            self.show_state("error", "Text could not be inserted.")
 
     def close(self):
         """Stop recording and discard any late completion on shutdown."""
