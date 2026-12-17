@@ -627,7 +627,27 @@ def test_matching_capture_requires_owned_focused_window(monkeypatch):
         "capture_target_result",
         lambda: runner.TargetResult(runner.TargetOutcome.MATCH, target),
     )
-    assert runner._matching_capture(100, attempts=1, focused_hwnd=lambda: 200) is None
+    assert runner._matching_capture(100, attempts=1, focused_hwnd=lambda: 0) is None
+
+
+def test_matching_capture_accepts_distinct_owned_entry_hwnd(monkeypatch):
+    target = runner.TargetSnapshot(hwnd=100, runtime_id=(1, 2))
+    monkeypatch.setattr(
+        runner,
+        "capture_target_result",
+        lambda: runner.TargetResult(runner.TargetOutcome.MATCH, target),
+    )
+    assert (
+        runner._matching_capture(100, attempts=1, focused_hwnd=lambda: 201) is not None
+    )
+
+
+def test_focus_still_matches_distinct_owned_entry_hwnd(monkeypatch):
+    target = runner.TargetSnapshot(hwnd=100, runtime_id=(1, 2))
+    monkeypatch.setattr(
+        runner, "check_focus", lambda target: runner.TargetOutcome.MATCH
+    )
+    assert runner._focus_still_matches(target, 100, lambda: 201)
 
 
 def test_focused_window_requires_exact_entry_hwnd(monkeypatch):

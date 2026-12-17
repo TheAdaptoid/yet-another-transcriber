@@ -906,7 +906,7 @@ def _matching_capture(
             captured.outcome == TargetOutcome.MATCH
             and captured.target is not None
             and captured.target.hwnd == owner_hwnd
-            and (focused_hwnd is None or focused_hwnd() == owner_hwnd)
+            and (focused_hwnd is None or bool(focused_hwnd()))
         ):
             return captured
         time.sleep(0.05)
@@ -934,7 +934,7 @@ def _focus_still_matches(
         target is not None
         and (owner_hwnd is None or target.hwnd == owner_hwnd)
         and check_focus(target) == TargetOutcome.MATCH
-        and (focused_hwnd is None or focused_hwnd() == owner_hwnd)
+        and (focused_hwnd is None or bool(focused_hwnd()))
     )
 
 
@@ -948,8 +948,12 @@ def _focused_window(root, focused_entry: int | None = None) -> int:
         focus = int(user32.GetFocus() or 0)
         if not focus:
             return 0
-        owner = int(root.winfo_id())
-        if int(user32.GetAncestor(focus, 2) or focus) != owner:
+        # Tk's winfo_id() can identify a child HWND rather than the native
+        # top-level wrapper. Compare GA_ROOT ancestors, not the Tk widget ID.
+        tk_window = int(root.winfo_id())
+        owner = int(user32.GetAncestor(tk_window, 2) or tk_window)
+        focused_owner = int(user32.GetAncestor(focus, 2) or focus)
+        if focused_owner != owner:
             return 0
         if focused_entry is not None and focus != focused_entry:
             return 0
