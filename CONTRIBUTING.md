@@ -54,6 +54,33 @@ For indicator changes, compare the rendered Windows states against the
 - Keep the VAD model pinned. Check the model before use. Do not transcribe
   without VAD.
 
+## Windows verification harness
+
+`scripts/windows_verification.py` provides opt-in integration evidence for
+Windows dictation behavior. The default invocation performs read-only
+preflight checks and prints a JSON report. It does not use the microphone,
+change focus or the clipboard, or touch a running instance:
+
+```powershell
+uv run python scripts/windows_verification.py
+```
+
+Interactive scenarios need explicit opt-in on an unlocked interactive desktop:
+
+```powershell
+uv run python scripts/windows_verification.py --confirm-interactive
+```
+
+Each scenario reports pass, fail, or blocked and whether it ran live or with
+fault injection. A missing prerequisite is blocked, never passed; the report
+names what is needed to run the scenario. The harness never stops a running
+instance, pastes outside its owned test target, or discards clipboard contents
+it cannot fully restore. It deletes only files it created under
+`%USERPROFILE%\.yat\tmp`, and reports withhold transcripts, window titles,
+clipboard contents, audio, and raw exception details. Record in the pull
+request which scenarios were live and which were fault-injected. The command
+exits nonzero when any scenario fails.
+
 ## Send a change
 
 Describe the problem, the change, and how you tested it in your pull request.
