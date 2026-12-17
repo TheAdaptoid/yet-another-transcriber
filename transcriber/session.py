@@ -299,13 +299,16 @@ class SessionController:
             model=self.paths.model.name,
         )
         self.state = "inserting"
+        # Bind the recovery inputs before any operation that can fail, so an
+        # early raise still reaches _report_failure with valid arguments
+        # instead of escaping as UnboundLocalError and wedging the controller.
+        submitted = False
+        result = None
         try:
             target = self.target
             focus = self._initial_focus(target)
             valid = _focus_matches(focus)
             output = safe_text(text)
-            submitted = False
-            result = None
             if valid and target is not None and output:
                 started = self.clock()
                 final_focus = None

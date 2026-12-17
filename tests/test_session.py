@@ -385,6 +385,30 @@ def test_failed_completion_callback_does_not_wedge_next_hotkey(tmp_path):
     assert ctl.state == "recording"
 
 
+def test_failed_initial_focus_does_not_wedge_next_hotkey(tmp_path):
+    ctl, _, _, states, _, work, ui, pastes, copies, _ = setup_controller(tmp_path)
+
+    def fail_initial_focus(target):
+        # An early raise must reach recovery with bound inputs instead of
+        # escaping as UnboundLocalError and wedging the controller.
+        raise RuntimeError("focus service unavailable")
+
+    ctl._initial_focus = fail_initial_focus
+    ctl.on_hotkey()
+    ctl.on_hotkey()
+    work.pop(0)()
+    ui.pop(0)()  # Completion must recover without raising.
+
+    assert ctl.state == "idle"
+    assert pastes == []  # Nothing submitted, so no paste was attempted.
+    assert copies == ["private words"]  # Recognized text stays selectable.
+    assert states[-1] == ("copy", "private words")
+    queued = []
+    ctl.enqueue_hotkey(queued.append)
+    queued.pop()()
+    assert ctl.state == "recording"
+
+
 def test_exception_before_clipboard_submission_preserves_sanitized_text(tmp_path):
     ctl, _, recognizer, states, _, work, ui, pastes, copies, _ = setup_controller(
         tmp_path
