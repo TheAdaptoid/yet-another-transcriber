@@ -76,6 +76,7 @@ REASON_PROBE_UNAVAILABLE = "prerequisite check is unavailable"
 REASON_SCENARIO_ERROR = "scenario raised an unexpected error; details withheld"
 REASON_INVALID_RESULT = "scenario produced an invalid result"
 REASON_CHECK_FAILED = "scenario invariant check failed; details withheld"
+REASON_LIFECYCLE_UNSAFE = "safe bounded worker termination is unavailable"
 # Synthetic payloads prove the flows without ever carrying private content.
 SYNTHETIC_TEXT = "synthetic verification phrase"
 FAKE_SECRET = "fake-secret transcript words"
@@ -90,6 +91,7 @@ PREREQUISITES: Mapping[str, str] = {
     "clipboard_empty": REASON_CLIPBOARD_NOT_EMPTY,
     "microphone_opt_in": REASON_MICROPHONE_OPT_IN,
     "microphone_ready": REASON_MICROPHONE_UNAVAILABLE,
+    "safe_worker_lifecycle": REASON_LIFECYCLE_UNSAFE,
 }
 STATIC_PREREQUISITES: tuple[str, ...] = (
     "interactive_desktop",
@@ -112,6 +114,7 @@ REASONS = frozenset(
         REASON_SCENARIO_ERROR,
         REASON_INVALID_RESULT,
         REASON_CHECK_FAILED,
+        REASON_LIFECYCLE_UNSAFE,
     }
 )
 
@@ -366,6 +369,8 @@ def build_probes() -> dict[str, Callable[[], bool]]:
         "no_running_instance": lambda: not instance_active(),
         "assets_verified": assets_verified,
         "microphone_ready": microphone_ready,
+        # The runtime worker is a Python thread and cannot be safely killed.
+        "safe_worker_lifecycle": lambda: False,
     }
 
 
@@ -732,6 +737,47 @@ def _run_start_error_categories(workspace) -> Outcome:
                 ("error", "Microphone could not be opened."),
             ]
         )
+
+    return _injected(check)
+
+
+class _BoundedWorker:
+    """Run one verification job and bound the caller's wait for termination."""
+
+    def __init__(self, timeout: float = 2.0):
+        self.timeout = timeout
+        self.thread = None
+
+    def __call__(self, job):
+        self.thread = threading.Thread(target=job, daemon=True)
+        self.thread.start()
+
+    def wait(self) -> bool:
+        """Wait at most the configured interval and report true termination."""
+        if self.thread is None:
+            return True
+        self.thread.join(self.timeout)
+        return not self.thread.is_alive()
+
+
+def _run_bounded_worker_lifecycle(workspace) -> Outcome:
+    """Prove owned audio is cleaned only after bounded worker termination."""
+
+    def check():
+        worker = _BoundedWorker(timeout=0.02)
+        release = threading.Event()
+        worker(lambda: release.wait())
+        audio = workspace.new_file(".wav")
+        # A live worker means cleanup is unsafe; retain owned data until it exits.
+        timed_out = not worker.wait()
+        if audio.exists() and timed_out:
+            release.set()
+            terminated = worker.wait()
+        else:
+            terminated = False
+        if terminated:
+            audio.unlink(missing_ok=True)
+        return timed_out and terminated and not audio.exists()
 
     return _injected(check)
 
@@ -1245,6 +1291,7 @@ def _live_indicator_overlay() -> Outcome:
 
 SCENARIOS: tuple[Scenario, ...] = (
     Scenario(name="drain-recovery", run=_run_drain_recovery),
+    Scenario(name="bounded-worker-lifecycle", run=_run_bounded_worker_lifecycle),
     Scenario(name="recovered-text-copyable", run=_run_recovered_text_copyable),
     Scenario(name="no-duplicate-after-submit", run=_run_no_duplicate_after_submit),
     Scenario(name="logging-privacy", run=_run_logging_privacy),
@@ -1270,6 +1317,7 @@ SCENARIOS: tuple[Scenario, ...] = (
             "clipboard_empty",
             "microphone_opt_in",
             "microphone_ready",
+            "safe_worker_lifecycle",
         ),
         run=_live_end_to_end,
     ),

@@ -22,6 +22,7 @@ INJECTED_SCENARIO_NAMES = frozenset(
         "logging-privacy",
         "start-failure-cleanup-origin",
         "start-error-categories",
+        "bounded-worker-lifecycle",
     }
 )
 LIVE_SCENARIO_NAMES = frozenset(
@@ -339,6 +340,13 @@ def test_workspace_rejects_unsafe_suffixes(tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
+def test_bounded_worker_lifecycle_waits_for_termination_before_audio_cleanup(tmp_path):
+    workspace = runner.OwnedWorkspace(tmp_path)
+    outcome = runner._run_bounded_worker_lifecycle(workspace)
+    assert outcome.status == runner.PASS
+    assert list(tmp_path.glob("yat-verify-*")) == []
+
+
 def test_results_only_use_allowed_statuses_modes_and_blocked_means_no_run():
     probes = ready_probes(clipboard_preservable=False)
 
@@ -447,7 +455,7 @@ def test_cli_opt_in_runs_ready_scenarios_and_reports_failures(
 
 def test_registry_declares_injected_and_live_scenarios_with_honest_prerequisites():
     names = {scenario.name for scenario in runner.SCENARIOS}
-    assert len(runner.SCENARIOS) == 10
+    assert len(runner.SCENARIOS) == 11
     assert names == INJECTED_SCENARIO_NAMES | LIVE_SCENARIO_NAMES
     for scenario in runner.SCENARIOS:
         assert callable(scenario.run)
@@ -484,7 +492,7 @@ def test_owned_workspace_new_tree_tracks_directories_and_cleanup_removes_only_th
 
 def test_injected_registry_scenarios_run_headlessly_and_report_privately(tmp_path):
     injected = [s for s in runner.SCENARIOS if s.name in INJECTED_SCENARIO_NAMES]
-    assert len(injected) == 6
+    assert len(injected) == 7
     results = runner.run_verification(
         injected, ready_probes(), runner.OwnedWorkspace(tmp_path), opt_in=True
     )
