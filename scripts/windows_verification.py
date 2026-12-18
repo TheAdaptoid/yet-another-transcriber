@@ -1137,16 +1137,38 @@ def _owned_root_hwnd(root) -> int:
 
 
 def _activate_owned_window(root) -> bool:
-    """Request normal Windows foreground activation for this owned window."""
+    """Temporarily attach this thread to activate only the owned test window."""
     user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    owner = _owned_root_hwnd(root)
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetWindowThreadProcessId.argtypes = [
+        wintypes.HWND,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+    user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+    user32.AttachThreadInput.restype = wintypes.BOOL
     user32.SetForegroundWindow.argtypes = [wintypes.HWND]
     user32.SetForegroundWindow.restype = wintypes.BOOL
-    user32.GetForegroundWindow.restype = wintypes.HWND
-    owner = _owned_root_hwnd(root)
-    return (
-        bool(user32.SetForegroundWindow(owner))
-        and int(user32.GetForegroundWindow() or 0) == owner
+
+    current_thread = int(kernel32.GetCurrentThreadId())
+    foreground = int(user32.GetForegroundWindow() or 0)
+    foreground_thread = (
+        int(user32.GetWindowThreadProcessId(foreground, None)) if foreground else 0
     )
+    if not owner or not foreground_thread or foreground_thread == current_thread:
+        return False
+    if not user32.AttachThreadInput(current_thread, foreground_thread, True):
+        return False
+    try:
+        return (
+            bool(user32.SetForegroundWindow(owner))
+            and int(user32.GetForegroundWindow() or 0) == owner
+        )
+    finally:
+        user32.AttachThreadInput(current_thread, foreground_thread, False)
 
 
 def _live_owned_window_focus() -> Outcome:
@@ -1163,10 +1185,11 @@ def _live_owned_window_focus() -> Outcome:
         owner = _owned_root_hwnd(root)
         entry.focus_set()
         root.update()
-        entry_hwnd = int(entry.winfo_id())
 
         def focused() -> int:
-            return _focused_window(root, entry_hwnd)
+            # Tk widgets share the root's native HWND; UIA runtime identity
+            # (checked below) proves the exact Entry is focused.
+            return _focused_window(root)
 
         captured = _matching_capture(owner, focused_hwnd=focused)
         if captured is None or captured.target is None:

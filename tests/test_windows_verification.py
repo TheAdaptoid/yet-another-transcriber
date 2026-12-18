@@ -1054,6 +1054,121 @@ def test_owned_window_activation_denial_is_reported_as_blocked(monkeypatch):
     assert outcome.reason == runner.REASON_FOREGROUND_DENIED
 
 
+def test_owned_window_activation_attaches_only_while_setting_foreground(monkeypatch):
+    calls = []
+
+    class Api:
+        def __init__(self, callback):
+            self.callback = callback
+
+        def __call__(self, *args):
+            return self.callback(*args)
+
+    class User32:
+        GetForegroundWindow = Api(lambda: 100)
+        SetForegroundWindow = Api(lambda hwnd: calls.append(("foreground", hwnd)) or 1)
+        AttachThreadInput = Api(
+            lambda source, target, attach: (
+                calls.append(("attach", source, target, attach)) or 1
+            )
+        )
+        GetWindowThreadProcessId = Api(lambda hwnd, process: hwnd + 1000)
+
+    monkeypatch.setattr(
+        runner.ctypes,
+        "windll",
+        type(
+            "Dlls",
+            (),
+            {
+                "user32": User32(),
+                "kernel32": type(
+                    "Kernel", (), {"GetCurrentThreadId": Api(lambda: 7)}
+                )(),
+            },
+        )(),
+        raising=False,
+    )
+    monkeypatch.setattr(runner, "_owned_root_hwnd", lambda root: 100)
+    assert runner._activate_owned_window(object())
+    assert calls == [
+        ("attach", 7, 1100, True),
+        ("foreground", 100),
+        ("attach", 7, 1100, False),
+    ]
+
+
+def test_owned_window_activation_detaches_after_foreground_failure(monkeypatch):
+    calls = []
+
+    class Api:
+        def __init__(self, callback):
+            self.callback = callback
+
+        def __call__(self, *args):
+            return self.callback(*args)
+
+    class User32:
+        GetForegroundWindow = Api(lambda: 100)
+        SetForegroundWindow = Api(lambda hwnd: calls.append("foreground") or 0)
+        AttachThreadInput = Api(
+            lambda source, target, attach: calls.append(("attach", attach)) or 1
+        )
+        GetWindowThreadProcessId = Api(lambda hwnd, process: 1100)
+
+    monkeypatch.setattr(
+        runner.ctypes,
+        "windll",
+        type(
+            "Dlls",
+            (),
+            {
+                "user32": User32(),
+                "kernel32": type(
+                    "Kernel", (), {"GetCurrentThreadId": Api(lambda: 7)}
+                )(),
+            },
+        )(),
+        raising=False,
+    )
+    monkeypatch.setattr(runner, "_owned_root_hwnd", lambda root: 100)
+    assert not runner._activate_owned_window(object())
+    assert calls == [("attach", True), "foreground", ("attach", False)]
+
+
+def test_owned_window_activation_fails_closed_when_attachment_fails(monkeypatch):
+    class Api:
+        def __init__(self, callback):
+            self.callback = callback
+
+        def __call__(self, *args):
+            return self.callback(*args)
+
+    class User32:
+        GetForegroundWindow = Api(lambda: 100)
+        SetForegroundWindow = Api(lambda hwnd: pytest.fail("must not activate"))
+        AttachThreadInput = Api(lambda source, target, attach: 0)
+        GetWindowThreadProcessId = Api(lambda hwnd, process: 1100)
+
+    monkeypatch.setattr(
+        runner.ctypes,
+        "windll",
+        type(
+            "Dlls",
+            (),
+            {
+                "user32": User32(),
+                "kernel32": type(
+                    "Kernel", (), {"GetCurrentThreadId": Api(lambda: 7)}
+                )(),
+            },
+        )(),
+        raising=False,
+    )
+    monkeypatch.setattr(runner, "_owned_root_hwnd", lambda root: 100)
+    assert not runner._activate_owned_window(object())
+
+
 def test_end_to_end_focus_check_fails_closed_before_capture_or_paste(monkeypatch):
     checks = []
     target = runner.TargetSnapshot(hwnd=100, runtime_id=(1, 2))
