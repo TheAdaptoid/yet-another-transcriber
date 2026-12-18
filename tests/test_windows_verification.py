@@ -1020,6 +1020,40 @@ def test_focused_window_requires_exact_entry_hwnd(monkeypatch):
     assert runner._focused_window(root, focused_entry=202) == 0
 
 
+@pytest.mark.parametrize(
+    ("desktop_name", "expected"),
+    [("Default", True), ("Winlogon", False), ("Screen-saver", False), ("", False)],
+)
+def test_only_default_input_desktop_is_interactive(monkeypatch, desktop_name, expected):
+    monkeypatch.setattr(runner, "_input_desktop_name", lambda: desktop_name)
+    assert runner.desktop_interactive() is expected
+
+
+def test_owned_window_activation_denial_is_reported_as_blocked(monkeypatch):
+    import tkinter as tk
+
+    class Root:
+        def update(self):
+            pass
+
+        def destroy(self):
+            pass
+
+    class Entry:
+        def __init__(self, root):
+            del root
+
+        def pack(self):
+            pass
+
+    monkeypatch.setattr(tk, "Tk", Root)
+    monkeypatch.setattr(tk, "Entry", Entry)
+    monkeypatch.setattr(runner, "_activate_owned_window", lambda root: False)
+    outcome = runner._live_owned_window_focus()
+    assert outcome.status == runner.BLOCKED
+    assert outcome.reason == runner.REASON_FOREGROUND_DENIED
+
+
 def test_end_to_end_focus_check_fails_closed_before_capture_or_paste(monkeypatch):
     checks = []
     target = runner.TargetSnapshot(hwnd=100, runtime_id=(1, 2))

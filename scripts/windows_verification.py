@@ -60,12 +60,16 @@ SCENARIO_NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 SUFFIX_PATTERN = re.compile(r"^\.[a-z0-9]{1,8}$")
 REASON_LIMIT = 160
 DESKTOP_READOBJECTS = 0x0001
+UOI_NAME = 2
 
 REASON_OPT_IN_REQUIRED = "explicit interactive opt-in is required"
 REASON_DESKTOP_UNAVAILABLE = "an unlocked interactive desktop is unavailable"
 REASON_INSTANCE_RUNNING = "another YAT instance is running and will not be interrupted"
 REASON_ASSETS_MISSING = "runtime assets or manifest verification failed"
 REASON_FOCUS_LOST = "the focused window is no longer the owned test target"
+REASON_FOREGROUND_DENIED = (
+    "Windows did not allow the owned test window to become foreground"
+)
 REASON_CLIPBOARD_UNSAFE = "clipboard contents cannot be preserved safely"
 REASON_CLIPBOARD_NOT_EMPTY = (
     "clear the clipboard, then confirm --confirm-empty-clipboard"
@@ -122,6 +126,7 @@ REASONS = frozenset(
         REASON_INSTANCE_RUNNING,
         REASON_ASSETS_MISSING,
         REASON_FOCUS_LOST,
+        REASON_FOREGROUND_DENIED,
         REASON_CLIPBOARD_UNSAFE,
         REASON_CLIPBOARD_NOT_EMPTY,
         REASON_CLIPBOARD_CHANGED,
@@ -383,7 +388,12 @@ def render_report(
 
 
 def desktop_interactive() -> bool:
-    """Best-effort read-only check that an input desktop can be opened."""
+    """Return whether the input desktop is the normal interactive desktop."""
+    return _input_desktop_name() == "Default"
+
+
+def _input_desktop_name() -> str | None:
+    """Read the input desktop name without switching or activating desktops."""
     try:
         user32 = ctypes.WinDLL("user32", use_last_error=True)
         user32.OpenInputDesktop.argtypes = (
@@ -394,11 +404,31 @@ def desktop_interactive() -> bool:
         user32.OpenInputDesktop.restype = wintypes.HANDLE
         handle = user32.OpenInputDesktop(0, False, DESKTOP_READOBJECTS)
         if not handle:
-            return False
-        user32.CloseDesktop(handle)
-        return True
+            return None
+        try:
+            name = ctypes.create_unicode_buffer(256)
+            required = wintypes.DWORD()
+            user32.GetUserObjectInformationW.argtypes = (
+                wintypes.HANDLE,
+                wintypes.INT,
+                wintypes.LPVOID,
+                wintypes.DWORD,
+                ctypes.POINTER(wintypes.DWORD),
+            )
+            user32.GetUserObjectInformationW.restype = wintypes.BOOL
+            if not user32.GetUserObjectInformationW(
+                handle,
+                UOI_NAME,
+                name,
+                ctypes.sizeof(name),
+                ctypes.byref(required),
+            ):
+                return None
+            return name.value
+        finally:
+            user32.CloseDesktop(handle)
     except OSError:
-        return False
+        return None
 
 
 def instance_active() -> bool:
@@ -1098,6 +1128,27 @@ def _focused_window(root, focused_entry: int | None = None) -> int:
         return 0
 
 
+def _owned_root_hwnd(root) -> int:
+    user32 = ctypes.windll.user32
+    user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetAncestor.restype = wintypes.HWND
+    hwnd = int(root.winfo_id())
+    return int(user32.GetAncestor(hwnd, 2) or hwnd)
+
+
+def _activate_owned_window(root) -> bool:
+    """Request normal Windows foreground activation for this owned window."""
+    user32 = ctypes.windll.user32
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    owner = _owned_root_hwnd(root)
+    return (
+        bool(user32.SetForegroundWindow(owner))
+        and int(user32.GetForegroundWindow() or 0) == owner
+    )
+
+
 def _live_owned_window_focus() -> Outcome:
     """Prove capture and focus checks agree on the harness-owned window."""
     import tkinter as tk
@@ -1107,10 +1158,11 @@ def _live_owned_window_focus() -> Outcome:
         entry = tk.Entry(root)
         entry.pack()
         root.update()
-        entry.focus_force()
+        if not _activate_owned_window(root):
+            return Outcome(BLOCKED, LIVE, REASON_FOREGROUND_DENIED)
+        owner = _owned_root_hwnd(root)
         entry.focus_set()
         root.update()
-        owner = int(root.winfo_id())
         entry_hwnd = int(entry.winfo_id())
 
         def focused() -> int:
@@ -1143,10 +1195,11 @@ def _live_clipboard_paste_roundtrip() -> Outcome:
         entry = tk.Entry(root, width=48)
         entry.pack(padx=16, pady=16)
         root.update()
-        entry.focus_force()
+        if not _activate_owned_window(root):
+            return Outcome(BLOCKED, LIVE, REASON_FOREGROUND_DENIED)
+        owner = _owned_root_hwnd(root)
         entry.focus_set()
         root.update()
-        owner = int(root.winfo_id())
         target = _matching_capture(owner, focused_hwnd=lambda: _focused_window(root))
         if target is None or target.target is None or not _stable_focus(target.target):
             outcome = Outcome(BLOCKED, LIVE, REASON_FOCUS_LOST)
@@ -1256,10 +1309,11 @@ def _live_end_to_end_worker(workspace: OwnedWorkspace) -> Outcome:  # noqa: C901
         prompt = tk.Label(root, text="Playing a local synthetic test phrase.")
         prompt.pack(padx=16, pady=8)
         root.update()
-        entry.focus_force()
+        if not _activate_owned_window(root):
+            return Outcome(BLOCKED, LIVE, REASON_FOREGROUND_DENIED)
+        owner = _owned_root_hwnd(root)
         entry.focus_set()
         root.update()
-        owner = int(root.winfo_id())
         entry_hwnd = int(entry.winfo_id())
 
         def focused():
