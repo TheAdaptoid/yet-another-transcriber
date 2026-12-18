@@ -42,6 +42,45 @@ def test_canceled_before_worker_does_not_launch_and_recognizer_is_reusable(tmp_p
     assert not list(paths.tmp.glob("yat-*.wav"))
 
 
+def test_recorder_uses_explicit_transient_device_without_reading_saved_selection(
+    monkeypatch,
+):
+    opened = []
+
+    class Stream:
+        def __init__(self, **kwargs):
+            opened.append(kwargs)
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        "transcriber.audio.resolve_device", lambda: pytest.fail("saved selection read")
+    )
+    monkeypatch.setattr(
+        "transcriber.audio.sd",
+        type(
+            "SD",
+            (),
+            {
+                "_initialized": 0,
+                "_initialize": staticmethod(lambda: None),
+                "_terminate": staticmethod(lambda: None),
+            },
+        )(),
+    )
+    recorder = Recorder(stream_factory=Stream, device=47)
+    recorder.start()
+    recorder.close()
+    assert opened[0]["device"] == 47
+
+
 def test_cancel_active_job_does_not_kill_next_job_and_cleans_wavs(tmp_path):
     from transcriber.recognizer import Cancellation
 

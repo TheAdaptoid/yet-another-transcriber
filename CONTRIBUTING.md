@@ -54,6 +54,53 @@ For indicator changes, compare the rendered Windows states against the
 - Keep the VAD model pinned. Check the model before use. Do not transcribe
   without VAD.
 
+## Windows verification harness
+
+`scripts/windows_verification.py` provides opt-in integration evidence for
+Windows dictation behavior. The default invocation performs read-only
+preflight checks and prints a JSON report. It does not use the microphone,
+change focus or the clipboard, or touch a running instance:
+
+```powershell
+uv run python scripts/windows_verification.py
+```
+
+Interactive scenarios need explicit opt-in on an unlocked interactive desktop:
+
+```powershell
+uv run python scripts/windows_verification.py --confirm-interactive
+```
+
+Clipboard scenarios require the explicit `--confirm-clipboard-mutation` opt-in.
+The synthetic transcript may remain on the clipboard or may be deleted by
+another application. The harness does not inspect or log clipboard contents and
+does not guarantee cleanup or preservation; its report marks clipboard residue
+as uncertain.
+
+The live end-to-end scenario also needs verified local assets and
+an available selected/default microphone. The read-only format check runs
+before recording. Add `--confirm-microphone` to opt in. It displays a
+five-second prompt to speak
+“YAT verification phrase,” uses the real recorder and pinned local VAD
+recognizer, and pastes only into its owned field. It closes the recorder and
+removes owned temporary audio even when recognition or insertion fails:
+
+```powershell
+uv run python scripts/windows_verification.py --confirm-interactive --confirm-clipboard-mutation --confirm-microphone
+```
+
+Each scenario reports pass, fail, or blocked and whether it ran live or with
+fault injection. A missing prerequisite is blocked, never passed; the report
+names what is needed to run the scenario. The harness does not stop a running
+instance or pastes outside its owned test target. The live microphone scenario
+runs in a bounded child process assigned to a Windows Job Object; owned audio
+is cleaned only after that process and its descendants have terminated. It
+deletes only files it created under
+`%USERPROFILE%\.yat\tmp`, and reports withhold transcripts, window titles,
+clipboard contents, audio, and raw exception details. Record in the pull
+request which scenarios were live and which were fault-injected. The command
+exits nonzero when any scenario fails.
+
 ## Send a change
 
 Describe the problem, the change, and how you tested it in your pull request.
