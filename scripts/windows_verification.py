@@ -95,6 +95,24 @@ REASON_PROBE_UNAVAILABLE = "prerequisite check is unavailable"
 REASON_SCENARIO_ERROR = "scenario raised an unexpected error; details withheld"
 REASON_INVALID_RESULT = "scenario produced an invalid result"
 REASON_CHECK_FAILED = "scenario invariant check failed; details withheld"
+REASON_STAGE_FIXTURE = "live scenario failed during fixture preparation"
+REASON_STAGE_DEVICE = "live scenario failed during virtual device setup"
+REASON_STAGE_FOCUS = "live scenario failed during owned focus setup"
+REASON_STAGE_RECORD = "live scenario failed during recording"
+REASON_STAGE_PLAYBACK = "live scenario failed during fixture playback"
+REASON_STAGE_RECOGNITION = "live scenario failed during recognition"
+REASON_STAGE_PASTE = "live scenario failed during paste"
+REASON_STAGE_COMPLETION = "live scenario failed during completion checks"
+REASON_STAGE_JOB = "live scenario worker job failed"
+REASON_STAGE_JOB_CRASH = "live scenario worker terminated abnormally"
+REASON_STAGE_JOB_EXIT = "live scenario worker exited unsuccessfully"
+REASON_STAGE_JOB_RESULT_MISSING = "live scenario worker returned no result"
+REASON_STAGE_JOB_PARENT = "live scenario job supervision failed"
+REASON_STAGE_JOB_START = "live scenario worker could not start"
+REASON_STAGE_JOB_ASSIGN = "live scenario worker could not be assigned safely"
+REASON_STAGE_JOB_RELEASE = "live scenario worker could not be released safely"
+REASON_STAGE_JOB_WAIT = "live scenario worker could not be joined safely"
+REASON_STAGE_JOB_RESULT = "live scenario worker result could not be read"
 REASON_LIFECYCLE_UNSAFE = (
     "safe worker termination is unconfirmed; "
     "clipboard may contain the synthetic transcript"
@@ -144,6 +162,24 @@ REASONS = frozenset(
         REASON_SCENARIO_ERROR,
         REASON_INVALID_RESULT,
         REASON_CHECK_FAILED,
+        REASON_STAGE_FIXTURE,
+        REASON_STAGE_DEVICE,
+        REASON_STAGE_FOCUS,
+        REASON_STAGE_RECORD,
+        REASON_STAGE_PLAYBACK,
+        REASON_STAGE_RECOGNITION,
+        REASON_STAGE_PASTE,
+        REASON_STAGE_COMPLETION,
+        REASON_STAGE_JOB,
+        REASON_STAGE_JOB_CRASH,
+        REASON_STAGE_JOB_EXIT,
+        REASON_STAGE_JOB_RESULT_MISSING,
+        REASON_STAGE_JOB_PARENT,
+        REASON_STAGE_JOB_START,
+        REASON_STAGE_JOB_ASSIGN,
+        REASON_STAGE_JOB_RELEASE,
+        REASON_STAGE_JOB_WAIT,
+        REASON_STAGE_JOB_RESULT,
         REASON_LIFECYCLE_UNSAFE,
     }
 )
@@ -156,6 +192,7 @@ class Outcome:
     status: str
     mode: str
     reason: str = ""
+    clipboard_residue: bool = False
 
 
 @dataclass(frozen=True)
@@ -166,6 +203,7 @@ class ScenarioResult:
     status: str
     mode: str
     reason: str
+    clipboard_residue: bool = False
 
 
 @dataclass(frozen=True)
@@ -359,7 +397,11 @@ def _validated_result(name: str, outcome: Outcome) -> ScenarioResult:
         and outcome.mode in (LIVE, INJECTED)
     ):
         return ScenarioResult(
-            name, outcome.status, outcome.mode, _known_reason(outcome.reason)
+            name,
+            outcome.status,
+            outcome.mode,
+            _known_reason(outcome.reason),
+            outcome.clipboard_residue,
         )
     return ScenarioResult(name, FAIL, NONE, REASON_INVALID_RESULT)
 
@@ -369,7 +411,7 @@ def render_report(
 ) -> dict[str, object]:
     """Build the fixed-schema report from allowlisted fields only."""
     return {
-        "schema": 1,
+        "schema": 2,
         "prerequisites": {
             key: bool(prerequisites[key])
             for key in STATIC_PREREQUISITES
@@ -381,6 +423,7 @@ def render_report(
                 "status": result.status,
                 "mode": result.mode,
                 "reason": result.reason,
+                "clipboard_residue": result.clipboard_residue,
             }
             for result in results
         ],
@@ -598,7 +641,7 @@ def _owned_paths(tree: Path) -> Paths:
 
 def _close_logs(logger) -> None:
     """Release owned log handles so cleanup can delete the tree."""
-    for handler in list(logger.handlers):
+    for handler in list(getattr(logger, "handlers", ())):
         logger.removeHandler(handler)
         handler.close()
 
@@ -1136,6 +1179,14 @@ def _owned_root_hwnd(root) -> int:
     return int(user32.GetAncestor(hwnd, 2) or hwnd)
 
 
+def _allow_child_foreground(pid: int) -> bool:
+    """Allow only the opted-in scenario process to activate its owned window."""
+    allow = ctypes.windll.user32.AllowSetForegroundWindow
+    allow.argtypes = [wintypes.DWORD]
+    allow.restype = wintypes.BOOL
+    return bool(allow(pid))
+
+
 def _activate_owned_window(root) -> bool:
     """Temporarily attach this thread to activate only the owned test window."""
     user32 = ctypes.windll.user32
@@ -1244,10 +1295,11 @@ def _live_clipboard_paste_roundtrip() -> Outcome:
             root.destroy()
         except tk.TclError:
             pass
-    return (
-        replace(outcome, reason=REASON_CLIPBOARD_RESIDUE)
-        if outcome.status == PASS
-        else outcome
+    residue = insertion is not None and insertion.sequence_number is not None
+    return replace(
+        outcome,
+        reason=REASON_CLIPBOARD_RESIDUE if outcome.status == PASS else outcome.reason,
+        clipboard_residue=residue,
     )
 
 
@@ -1271,6 +1323,7 @@ def _live_end_to_end_worker(workspace: OwnedWorkspace) -> Outcome:  # noqa: C901
     expected_text: list[str] = []
     messages: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
     timed_out = [False]
+    stage_reason = [REASON_STAGE_FIXTURE]
 
     def show_state(state, shown=None):
         del shown
@@ -1310,6 +1363,7 @@ def _live_end_to_end_worker(workspace: OwnedWorkspace) -> Outcome:  # noqa: C901
         paths = replace(
             Paths.for_home(Path(os.environ["USERPROFILE"])), tmp=tree / "tmp"
         )
+        stage_reason[0] = REASON_STAGE_DEVICE
         endpoints = resolve_virtual_endpoints(sd.query_devices(), sd.query_hostapis())
         sd.check_input_settings(
             device=endpoints.input_index, samplerate=16000, channels=1, dtype="int16"
@@ -1318,6 +1372,7 @@ def _live_end_to_end_worker(workspace: OwnedWorkspace) -> Outcome:  # noqa: C901
             device=endpoints.output_index, samplerate=16000, channels=1, dtype="int16"
         )
         fixture = workspace.new_file(".wav")
+        stage_reason[0] = REASON_STAGE_FIXTURE
         _create_local_speech_fixture(fixture, expected_phrase)
         with wave.open(str(fixture), "rb") as source:
             rate = source.getframerate()
@@ -1332,6 +1387,7 @@ def _live_end_to_end_worker(workspace: OwnedWorkspace) -> Outcome:  # noqa: C901
         prompt = tk.Label(root, text="Playing a local synthetic test phrase.")
         prompt.pack(padx=16, pady=8)
         root.update()
+        stage_reason[0] = REASON_STAGE_FOCUS
         if not _activate_owned_window(root):
             return Outcome(BLOCKED, LIVE, REASON_FOREGROUND_DENIED)
         owner = _owned_root_hwnd(root)
@@ -1367,6 +1423,7 @@ def _live_end_to_end_worker(workspace: OwnedWorkspace) -> Outcome:  # noqa: C901
             paste=paste,
             copy=lambda text: ClipboardOutcome.FAILED,
         )
+        stage_reason[0] = REASON_STAGE_RECORD
 
         def timeout():
             if controller is not None and controller.state != "idle":
@@ -1379,6 +1436,7 @@ def _live_end_to_end_worker(workspace: OwnedWorkspace) -> Outcome:  # noqa: C901
 
         def play_fixture():
             try:
+                stage_reason[0] = REASON_STAGE_PLAYBACK
                 sd.play(
                     samples.reshape(-1, channels),
                     samplerate=rate,
@@ -1389,13 +1447,15 @@ def _live_end_to_end_worker(workspace: OwnedWorkspace) -> Outcome:  # noqa: C901
                 completion.append(("playback-error", None))
             finally:
                 if root.winfo_exists():
+                    stage_reason[0] = REASON_STAGE_RECORD
                     root.after(100, controller.on_hotkey)
 
         root.after(1100, play_fixture)
         root.after(45000, timeout)
         root.mainloop()
+        stage_reason[0] = _live_failure_stage(completion, logger.events)
         outcome = (
-            Outcome(FAIL, LIVE, REASON_CHECK_FAILED)
+            Outcome(FAIL, LIVE, _live_failure_stage(completion, logger.events))
             if timed_out[0]
             or completion[-1:] == [("playback-error", None)]
             or not _end_to_end_completed(
@@ -1404,9 +1464,9 @@ def _live_end_to_end_worker(workspace: OwnedWorkspace) -> Outcome:  # noqa: C901
             else Outcome(PASS, LIVE)
         )
     except RecognitionError:
-        outcome = Outcome(FAIL, LIVE, REASON_CHECK_FAILED)
+        outcome = Outcome(FAIL, LIVE, REASON_STAGE_RECOGNITION)
     except Exception:
-        outcome = Outcome(FAIL, LIVE, REASON_CHECK_FAILED)
+        outcome = Outcome(FAIL, LIVE, stage_reason[0])
     finally:
         try:
             if controller is not None:
@@ -1421,10 +1481,11 @@ def _live_end_to_end_worker(workspace: OwnedWorkspace) -> Outcome:  # noqa: C901
                     root.destroy()
                 except tk.TclError:
                     pass
-    return (
-        replace(outcome, reason=REASON_CLIPBOARD_RESIDUE)
-        if outcome.status == PASS
-        else outcome
+    residue = insertion is not None and insertion.sequence_number is not None
+    return replace(
+        outcome,
+        reason=REASON_CLIPBOARD_RESIDUE if outcome.status == PASS else outcome.reason,
+        clipboard_residue=residue,
     )
 
 
@@ -1470,6 +1531,40 @@ def _end_to_end_completed(
         and bool(expected_text)
         and " ".join(re.findall(r"[a-z]+", entry.get().casefold())) == expected_phrase
     )
+
+
+def _live_failure_stage(completion, events) -> str:
+    """Map only known state/event names to bounded stage diagnostics."""
+    names = {event.get("event") for event in events if isinstance(event, dict)}
+    errors = {
+        event.get("error_category")
+        for event in events
+        if isinstance(event, dict) and event.get("event") == "error"
+    }
+    states = {state for state, _ in completion}
+    if "focus" in errors or "focus_check" in names:
+        return REASON_STAGE_FOCUS
+    if "microphone" in errors:
+        return REASON_STAGE_RECORD
+    if "paste" in names or states.intersection(
+        {"copy", "copy_focus", "copy_input", "copy_clipboard", "copy_failed"}
+    ):
+        return REASON_STAGE_PASTE
+    if (
+        "audio" in names
+        or "transcribing" in states
+        or errors.intersection(
+            {"cli_missing", "cli_failed", "cli_timeout", "model", "unknown"}
+        )
+    ):
+        return REASON_STAGE_RECOGNITION
+    if "recording" in names or "mic_open" in names:
+        return REASON_STAGE_RECORD
+    if "playback-error" in states:
+        return REASON_STAGE_PLAYBACK
+    if "timeout" in states:
+        return REASON_STAGE_COMPLETION
+    return REASON_STAGE_RECORD
 
 
 def _end_to_end_clipboard_cleanup(insertion: _TestInsertion) -> Outcome | None:
@@ -1612,7 +1707,9 @@ def _live_end_to_end_child(root: str, result_queue, assigned) -> None:
     assigned.wait()
     try:
         result = _live_end_to_end_worker(OwnedWorkspace(Path(root)))
-        result_queue.put((result.status, result.mode, result.reason))
+        result_queue.put(
+            (result.status, result.mode, result.reason, result.clipboard_residue)
+        )
     except BaseException:
         result_queue.put((FAIL, LIVE, REASON_CHECK_FAILED))
 
@@ -1629,12 +1726,18 @@ def _live_end_to_end(workspace: OwnedWorkspace) -> Outcome:  # noqa: C901
     job = _WindowsJob()
     started = False
     assigned_to_job = False
+    job_stage = ["start"]
     try:
         process.start()
         started = True
-        job.assign(cast(int, getattr(process, "_handle")))
+        job_stage[0] = "assign"
+        job.assign(process.sentinel)
         assigned_to_job = True
+        job_stage[0] = "release"
+        if process.pid is not None:
+            _allow_child_foreground(process.pid)
         assigned.set()
+        job_stage[0] = "wait"
         process.join(60)
         if process.is_alive():
             job.terminate()
@@ -1642,19 +1745,35 @@ def _live_end_to_end(workspace: OwnedWorkspace) -> Outcome:  # noqa: C901
             if process.is_alive() or not job.wait_empty(10):
                 workspace.cleanup_safe = False
                 return Outcome(BLOCKED, LIVE, REASON_LIFECYCLE_UNSAFE)
-            return Outcome(FAIL, LIVE, REASON_CLIPBOARD_FAILURE)
+            return Outcome(FAIL, LIVE, REASON_STAGE_JOB, True)
         if not job.wait_empty(10):
             workspace.cleanup_safe = False
             return Outcome(BLOCKED, LIVE, REASON_LIFECYCLE_UNSAFE)
+        job_stage[0] = "result"
         if process.exitcode != 0:
-            return Outcome(FAIL, LIVE, REASON_CLIPBOARD_FAILURE)
+            reason = (
+                REASON_STAGE_JOB_CRASH
+                if process.exitcode is not None and process.exitcode < 0
+                else REASON_STAGE_JOB_EXIT
+            )
+            return Outcome(FAIL, LIVE, reason, True)
         try:
-            status, mode, reason = results.get(timeout=1)
+            result = results.get(timeout=1)
         except queue.Empty:
-            return Outcome(FAIL, LIVE, REASON_CLIPBOARD_FAILURE)
+            return Outcome(FAIL, LIVE, REASON_STAGE_JOB_RESULT_MISSING, True)
+        if len(result) == 4:
+            status, mode, reason, clipboard_residue = result
+        else:
+            status, mode, reason = result
+            clipboard_residue = status == PASS
         if status == PASS:
-            return Outcome(status, mode, REASON_CLIPBOARD_RESIDUE)
-        return Outcome(status, mode, REASON_CLIPBOARD_FAILURE)
+            return Outcome(status, mode, REASON_CLIPBOARD_RESIDUE, True)
+        return Outcome(
+            status,
+            mode,
+            _known_reason(reason) or REASON_STAGE_JOB,
+            clipboard_residue=bool(clipboard_residue),
+        )
     except Exception:
         if started and process.is_alive() and not assigned_to_job:
             process.terminate()
@@ -1672,7 +1791,14 @@ def _live_end_to_end(workspace: OwnedWorkspace) -> Outcome:  # noqa: C901
             workspace.cleanup_safe = False
         if not workspace.cleanup_safe:
             return Outcome(BLOCKED, LIVE, REASON_LIFECYCLE_UNSAFE)
-        return Outcome(FAIL, LIVE, REASON_CLIPBOARD_FAILURE)
+        reason = {
+            "start": REASON_STAGE_JOB_START,
+            "assign": REASON_STAGE_JOB_ASSIGN,
+            "release": REASON_STAGE_JOB_RELEASE,
+            "wait": REASON_STAGE_JOB_WAIT,
+            "result": REASON_STAGE_JOB_RESULT,
+        }.get(job_stage[0], REASON_STAGE_JOB_PARENT)
+        return Outcome(FAIL, LIVE, reason, True)
     finally:
         job.close()
         if started:

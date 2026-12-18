@@ -348,12 +348,30 @@ def test_bounded_worker_lifecycle_waits_for_termination_before_audio_cleanup(tmp
     assert list(tmp_path.glob("yat-verify-*")) == []
 
 
+def test_close_logs_accepts_in_memory_recording_logger():
+    runner._close_logs(runner._RecordingLogger())
+
+
+def test_allow_child_foreground_targets_only_the_scenario_process(monkeypatch):
+    calls = []
+    user32 = type(
+        "User32",
+        (),
+        {"AllowSetForegroundWindow": staticmethod(lambda pid: calls.append(pid) or 1)},
+    )()
+    monkeypatch.setattr(runner.ctypes, "windll", type("Dlls", (), {"user32": user32})())
+    assert runner._allow_child_foreground(4321)
+    assert calls == [4321]
+
+
 def test_live_child_uses_job_and_reports_completed_result(monkeypatch, tmp_path):  # noqa: C901
     events = []
 
     class Child:
         exitcode = 0
-        _handle = 123
+        sentinel = 123
+        pid = 4321
+        pid = 4321
 
         def start(self):
             events.append("start")
@@ -409,16 +427,77 @@ def test_live_child_uses_job_and_reports_completed_result(monkeypatch, tmp_path)
 
     monkeypatch.setattr(runner.multiprocessing, "get_context", lambda mode: Context())
     monkeypatch.setattr(runner, "_WindowsJob", Job)
+    monkeypatch.setattr(runner, "_allow_child_foreground", lambda pid: True)
     workspace = runner.OwnedWorkspace(tmp_path)
     result = runner._live_end_to_end(workspace)
     assert result == runner.Outcome(
-        runner.PASS, runner.LIVE, runner.REASON_CLIPBOARD_RESIDUE
+        runner.PASS, runner.LIVE, runner.REASON_CLIPBOARD_RESIDUE, True
     )
     assert events[0] == "start"
     assert ("join", 60) in events
     assert "terminate" not in events
     workspace.cleanup()
     assert list(tmp_path.glob("yat-verify-*")) == []
+
+
+def test_live_child_failure_reason_survives_clipboard_residue_check(  # noqa: C901
+    monkeypatch, tmp_path
+):
+    class Child:
+        exitcode = 0
+        sentinel = 123
+        pid = 4321
+
+        def start(self):
+            pass
+
+        def join(self, timeout):
+            pass
+
+        def is_alive(self):
+            return False
+
+        def close(self):
+            pass
+
+    class Results:
+        def get(self, timeout):
+            return (
+                runner.FAIL,
+                runner.LIVE,
+                runner.REASON_VIRTUAL_SIGNAL_MISSING,
+                True,
+            )
+
+        def close(self):
+            pass
+
+    class Context:
+        def Queue(self):
+            return Results()
+
+        def Event(self):
+            return type("Gate", (), {"set": lambda self: None})()
+
+        def Process(self, **kwargs):
+            return Child()
+
+    class Job:
+        def assign(self, handle):
+            pass
+
+        def wait_empty(self, timeout):
+            return True
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(runner.multiprocessing, "get_context", lambda mode: Context())
+    monkeypatch.setattr(runner, "_WindowsJob", Job)
+    result = runner._live_end_to_end(runner.OwnedWorkspace(tmp_path))
+    assert result.status == runner.FAIL
+    assert result.reason == runner.REASON_VIRTUAL_SIGNAL_MISSING
+    assert result.clipboard_residue
 
 
 def test_live_child_waits_for_parent_assignment_before_worker(monkeypatch, tmp_path):
@@ -506,7 +585,8 @@ def test_live_child_assignment_failure_never_releases_worker(  # noqa: C901
     events = []
 
     class Child:
-        _handle = 123
+        sentinel = 123
+        pid = 4321
         exitcode = -1
         alive = True
 
@@ -579,7 +659,8 @@ def test_unterminated_live_child_preserves_owned_audio(monkeypatch, tmp_path):  
 
     class Child:
         exitcode = None
-        _handle = 123
+        sentinel = 123
+        pid = 4321
 
         def start(self):
             pass
@@ -632,7 +713,8 @@ def test_crashed_live_child_reports_possible_clipboard_residue(  # noqa: C901
 ):
     class Child:
         exitcode = 1
-        _handle = 123
+        sentinel = 123
+        pid = 4321
 
         def start(self):
             pass
@@ -677,7 +759,8 @@ def test_crashed_live_child_reports_possible_clipboard_residue(  # noqa: C901
     monkeypatch.setattr(runner, "_WindowsJob", Job)
     outcome = runner._live_end_to_end(runner.OwnedWorkspace(tmp_path))
     assert outcome.status == runner.FAIL
-    assert outcome.reason == runner.REASON_CLIPBOARD_FAILURE
+    assert outcome.reason == runner.REASON_STAGE_JOB_EXIT
+    assert outcome.clipboard_residue
 
 
 def test_results_only_use_allowed_statuses_modes_and_blocked_means_no_run():
@@ -722,12 +805,12 @@ def test_report_is_machine_readable_and_privacy_safe(tmp_path):
     )
     report = runner.render_report(results, runner.preflight(ready_probes()))
     assert set(report) == {"schema", "prerequisites", "results"}
-    assert report["schema"] == 1
+    assert report["schema"] == 2
     assert set(report["prerequisites"]) == set(runner.STATIC_PREREQUISITES)
     assert all(isinstance(value, bool) for value in report["prerequisites"].values())
     assert len(report["results"]) == 1
     entry = report["results"][0]
-    assert set(entry) == {"name", "status", "mode", "reason"}
+    assert set(entry) == {"name", "status", "mode", "reason", "clipboard_residue"}
     text = json.dumps(report)
     assert json.loads(text) == report
     assert "private clipboard contents leaked here" not in text
