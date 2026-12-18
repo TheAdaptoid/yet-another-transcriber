@@ -1443,10 +1443,11 @@ def _live_end_to_end_worker(workspace: OwnedWorkspace) -> Outcome:  # noqa: C901
         owner = _owned_root_hwnd(root)
         entry.focus_set()
         root.update()
-        entry_hwnd = int(entry.winfo_id())
 
         def focused():
-            return _focused_window(root, entry_hwnd)
+            # Tk entries may share the root HWND. Verify the owned window here;
+            # capture_target/check_focus enforce the exact focused UIA identity.
+            return _focused_window(root)
 
         def capture_owned():
             return _matching_capture(owner, focused_hwnd=focused)

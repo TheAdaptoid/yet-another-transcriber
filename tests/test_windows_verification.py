@@ -1163,7 +1163,11 @@ def test_focused_window_requires_exact_entry_hwnd(monkeypatch):
 
     class User32:
         GetFocus = Api(201)
-        GetAncestor = Api(100)
+
+        @staticmethod
+        def GetAncestor(hwnd, flag):
+            assert flag == 2
+            return {200: 100, 201: 100}[hwnd]
 
     monkeypatch.setattr(
         runner.ctypes,
@@ -1174,6 +1178,40 @@ def test_focused_window_requires_exact_entry_hwnd(monkeypatch):
     root = type("Root", (), {"winfo_id": lambda self: 100})()
     assert runner._focused_window(root, focused_entry=201) == 201
     assert runner._focused_window(root, focused_entry=202) == 0
+
+
+def test_focused_window_accepts_tk_child_hwnd_with_owned_root_focus(monkeypatch):
+    class Api:
+        def __init__(self, result):
+            self.result = result
+
+        def __call__(self, *args):
+            return self.result
+
+    class User32:
+        GetFocus = Api(201)
+        GetAncestor = Api(100)
+
+    monkeypatch.setattr(
+        runner.ctypes,
+        "windll",
+        type("Dlls", (), {"user32": User32()})(),
+        raising=False,
+    )
+    root = type("Root", (), {"winfo_id": lambda self: 200})()
+    assert runner._focused_window(root) == 201
+
+
+def test_end_to_end_focus_uses_owned_hwnd_and_exact_uia_identity(monkeypatch):
+    target = runner.TargetSnapshot(hwnd=100, runtime_id=(1, 2))
+    monkeypatch.setattr(
+        runner, "check_focus", lambda current: runner.TargetOutcome.MATCH
+    )
+    assert runner._focus_still_matches(target, 100, lambda: 201)
+    monkeypatch.setattr(
+        runner, "check_focus", lambda current: runner.TargetOutcome.CHANGED
+    )
+    assert not runner._focus_still_matches(target, 100, lambda: 201)
 
 
 @pytest.mark.parametrize(
