@@ -17,9 +17,10 @@ _backend_lock = threading.Lock()
 class Recorder:
     """Capture samples in memory, rejecting stale stream callbacks."""
 
-    def __init__(self, stream_factory=sd.InputStream):
+    def __init__(self, stream_factory=sd.InputStream, device=None):
         """Initialize the recorder with an injectable stream factory."""
         self._stream_factory = stream_factory
+        self._device = device
         self._lock = threading.Lock()
         self._generation = 0
         self._active = False
@@ -63,7 +64,7 @@ class Recorder:
             if sd._initialized:
                 sd._terminate()
             sd._initialize()
-            device = resolve_device()
+            device = self._device if self._device is not None else resolve_device()
             self._stream = self._stream_factory(
                 device=device,
                 samplerate=SAMPLE_RATE,

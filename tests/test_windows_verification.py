@@ -1131,3 +1131,110 @@ def test_fault_scenario_self_check_reports_when_invariant_breaks(monkeypatch):
     assert results[0].status == runner.FAIL
     assert results[0].mode == runner.INJECTED
     assert results[0].reason == runner.REASON_CHECK_FAILED
+
+
+def test_virtual_endpoints_match_name_and_host_api_and_require_unique_supported_pair():
+    devices = [
+        {
+            "name": "Line 1 (Virtual Audio Cable)",
+            "hostapi": 0,
+            "max_input_channels": 2,
+            "max_output_channels": 0,
+            "default_samplerate": 48000,
+        },
+        {
+            "name": "Line 1 (Virtual Audio Cable)",
+            "hostapi": 0,
+            "max_input_channels": 0,
+            "max_output_channels": 2,
+            "default_samplerate": 48000,
+        },
+        {
+            "name": "Line 1 (Virtual Audio Cable)",
+            "hostapi": 2,
+            "max_input_channels": 2,
+            "max_output_channels": 2,
+            "default_samplerate": 48000,
+        },
+    ]
+    hostapis = [{"name": "MME"}, {"name": "WASAPI"}]
+    pair = runner.resolve_virtual_endpoints(devices, hostapis, "MME")
+    assert (pair.input_index, pair.output_index) == (0, 1)
+
+
+def test_local_speech_fixture_passes_text_and_path_as_environment(
+    monkeypatch, tmp_path
+):
+    calls = []
+    monkeypatch.setattr(runner.os, "name", "nt")
+    monkeypatch.setattr(
+        runner.subprocess, "run", lambda *args, **kwargs: calls.append((args, kwargs))
+    )
+    output = tmp_path / "fixture.wav"
+    runner._create_local_speech_fixture(output, "the quick brown fox")
+    args, kwargs = calls[0]
+    assert args[0][-2] == "-Command"
+    assert kwargs["env"]["YAT_FIXTURE_PATH"] == str(output)
+    assert kwargs["env"]["YAT_FIXTURE_TEXT"] == "the quick brown fox"
+    assert kwargs["check"] is True
+
+
+@pytest.mark.parametrize(
+    "devices, hostapis, expected",
+    [
+        ([], [], runner.REASON_VIRTUAL_DEVICES_MISSING),
+        (
+            [
+                {
+                    "name": "Line 1 (Virtual Audio Cable)",
+                    "hostapi": 0,
+                    "max_input_channels": 1,
+                    "max_output_channels": 0,
+                    "default_samplerate": 48000,
+                },
+                {
+                    "name": "Line 1 (Virtual Audio Cable)",
+                    "hostapi": 0,
+                    "max_input_channels": 0,
+                    "max_output_channels": 1,
+                    "default_samplerate": 48000,
+                },
+                {
+                    "name": "Line 1 (Virtual Audio Cable)",
+                    "hostapi": 0,
+                    "max_input_channels": 1,
+                    "max_output_channels": 0,
+                    "default_samplerate": 48000,
+                },
+            ],
+            [{"name": "MME"}],
+            runner.REASON_VIRTUAL_DEVICES_AMBIGUOUS,
+        ),
+        (
+            [
+                {
+                    "name": "Line 1 (Virtual Audio Cable)",
+                    "hostapi": 0,
+                    "max_input_channels": 1,
+                    "max_output_channels": 0,
+                    "default_samplerate": 8000,
+                },
+                {
+                    "name": "Line 1 (Virtual Audio Cable)",
+                    "hostapi": 0,
+                    "max_input_channels": 0,
+                    "max_output_channels": 1,
+                    "default_samplerate": 8000,
+                },
+            ],
+            [{"name": "MME"}],
+            runner.REASON_VIRTUAL_FORMAT_UNSUPPORTED,
+        ),
+    ],
+)
+def test_virtual_endpoint_discovery_blocks_missing_ambiguous_or_unsupported(
+    devices, hostapis, expected
+):
+    with pytest.raises(runner.VirtualAudioError) as error:
+        runner.resolve_virtual_endpoints(devices, hostapis, "MME")
+    assert error.value.reason == expected

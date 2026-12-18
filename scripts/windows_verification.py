@@ -10,9 +10,11 @@ import os
 import queue
 import re
 import shutil
+import subprocess
 import threading
 import time
 import uuid
+import wave
 from collections.abc import Callable, Mapping, Sequence
 from ctypes import wintypes
 from dataclasses import dataclass, replace
@@ -78,6 +80,13 @@ REASON_MICROPHONE_OPT_IN = "microphone use requires --confirm-microphone"
 REASON_MICROPHONE_UNAVAILABLE = (
     "microphone is unavailable; run 'yat doctor' and 'yat microphone list'"
 )
+REASON_VIRTUAL_DEVICES_MISSING = "Line 1 virtual audio input or output was not found"
+REASON_VIRTUAL_DEVICES_AMBIGUOUS = "Line 1 virtual audio endpoints are ambiguous"
+REASON_VIRTUAL_FORMAT_UNSUPPORTED = (
+    "Line 1 virtual audio endpoints do not support 16 kHz mono"
+)
+REASON_VIRTUAL_SIGNAL_MISSING = "virtual cable playback was not captured"
+REASON_EXPECTED_WORDS_MISSING = "recognized words did not match the expected phrase"
 REASON_PROBE_UNAVAILABLE = "prerequisite check is unavailable"
 REASON_SCENARIO_ERROR = "scenario raised an unexpected error; details withheld"
 REASON_INVALID_RESULT = "scenario produced an invalid result"
@@ -121,6 +130,11 @@ REASONS = frozenset(
         REASON_CLIPBOARD_OPT_IN,
         REASON_MICROPHONE_OPT_IN,
         REASON_MICROPHONE_UNAVAILABLE,
+        REASON_VIRTUAL_DEVICES_MISSING,
+        REASON_VIRTUAL_DEVICES_AMBIGUOUS,
+        REASON_VIRTUAL_FORMAT_UNSUPPORTED,
+        REASON_VIRTUAL_SIGNAL_MISSING,
+        REASON_EXPECTED_WORDS_MISSING,
         REASON_PROBE_UNAVAILABLE,
         REASON_SCENARIO_ERROR,
         REASON_INVALID_RESULT,
@@ -147,6 +161,52 @@ class ScenarioResult:
     status: str
     mode: str
     reason: str
+
+
+@dataclass(frozen=True)
+class VirtualEndpoints:
+    """Current transient indices for a unique virtual input/output pair."""
+
+    input_index: int
+    output_index: int
+
+
+class VirtualAudioError(RuntimeError):
+    """A safe, allowlisted virtual audio prerequisite failure."""
+
+    def __init__(self, reason: str):
+        """Store a report-safe failure reason."""
+        super().__init__(reason)
+        self.reason = reason
+
+
+def resolve_virtual_endpoints(devices, hostapis, host_api_name="MME"):
+    """Resolve one Line 1 input/output pair by endpoint name and host API."""
+    api_names = {index: item.get("name") for index, item in enumerate(hostapis)}
+    inputs = [
+        index
+        for index, device in enumerate(devices)
+        if device.get("name", "").strip().casefold() == "line 1 (virtual audio cable)"
+        and api_names.get(device.get("hostapi")) == host_api_name
+        and device.get("max_input_channels", 0) > 0
+    ]
+    outputs = [
+        index
+        for index, device in enumerate(devices)
+        if device.get("name", "").strip().casefold() == "line 1 (virtual audio cable)"
+        and api_names.get(device.get("hostapi")) == host_api_name
+        and device.get("max_output_channels", 0) > 0
+    ]
+    if not inputs or not outputs:
+        raise VirtualAudioError(REASON_VIRTUAL_DEVICES_MISSING)
+    if len(inputs) != 1 or len(outputs) != 1:
+        raise VirtualAudioError(REASON_VIRTUAL_DEVICES_AMBIGUOUS)
+    if any(
+        devices[index].get("default_samplerate", 0) < 16000
+        for index in (inputs[0], outputs[0])
+    ):
+        raise VirtualAudioError(REASON_VIRTUAL_FORMAT_UNSUPPORTED)
+    return VirtualEndpoints(inputs[0], outputs[0])
 
 
 @dataclass(frozen=True)
@@ -366,11 +426,18 @@ def assets_verified() -> bool:
 
 
 def microphone_ready() -> bool:
-    """Check the selected/default device format without opening a stream."""
-    from transcriber.microphones import check_format, resolve_device
+    """Check the unique Line 1 virtual input/output formats without opening them."""
 
     try:
-        check_format(resolve_device())
+        import sounddevice as sd
+
+        endpoints = resolve_virtual_endpoints(sd.query_devices(), sd.query_hostapis())
+        sd.check_input_settings(
+            device=endpoints.input_index, samplerate=16000, channels=1, dtype="int16"
+        )
+        sd.check_output_settings(
+            device=endpoints.output_index, samplerate=16000, channels=1, dtype="int16"
+        )
         return True
     except Exception:
         return False
@@ -383,9 +450,18 @@ def build_probes() -> dict[str, Callable[[], bool]]:
         "no_running_instance": lambda: not instance_active(),
         "assets_verified": assets_verified,
         "microphone_ready": microphone_ready,
-        # The runtime worker is a Python thread and cannot be safely killed.
-        "safe_worker_lifecycle": lambda: False,
+        "safe_worker_lifecycle": _safe_worker_lifecycle_ready,
     }
+
+
+def _safe_worker_lifecycle_ready() -> bool:
+    """Verify a Windows Job Object can be created before live audio starts."""
+    try:
+        job = _WindowsJob()
+        job.close()
+        return True
+    except Exception:
+        return False
 
 
 def default_workspace_root() -> Path:
@@ -1100,11 +1176,15 @@ def _live_clipboard_paste_roundtrip() -> Outcome:
 
 
 def _live_end_to_end_worker(workspace: OwnedWorkspace) -> Outcome:  # noqa: C901
-    """Record a prompted phrase, run pinned local VAD recognition, and paste."""
+    """Play local synthetic speech into Line 1, capture, recognize, and paste."""
     import tkinter as tk
+
+    import numpy as np
+    import sounddevice as sd
 
     from transcriber.recognizer import RecognitionError
 
+    expected_phrase = "the quick brown fox jumps over the lazy dog"
     root = tk.Tk()
     recognizer = None
     controller = None
@@ -1141,6 +1221,9 @@ def _live_end_to_end_worker(workspace: OwnedWorkspace) -> Outcome:  # noqa: C901
             root.after(20, drain_messages)
 
     def paste(text, **kwargs):
+        normalized = " ".join(re.findall(r"[a-z]+", safe_text(text).casefold()))
+        if normalized != expected_phrase:
+            return PasteOutcome.CLIPBOARD_FAILED
         expected_text.append(safe_text(text))
         if insertion is None:
             return PasteOutcome.CLIPBOARD_FAILED
@@ -1151,14 +1234,26 @@ def _live_end_to_end_worker(workspace: OwnedWorkspace) -> Outcome:  # noqa: C901
         paths = replace(
             Paths.for_home(Path(os.environ["USERPROFILE"])), tmp=tree / "tmp"
         )
-        recorder = Recorder()
+        endpoints = resolve_virtual_endpoints(sd.query_devices(), sd.query_hostapis())
+        sd.check_input_settings(
+            device=endpoints.input_index, samplerate=16000, channels=1, dtype="int16"
+        )
+        sd.check_output_settings(
+            device=endpoints.output_index, samplerate=16000, channels=1, dtype="int16"
+        )
+        fixture = workspace.new_file(".wav")
+        _create_local_speech_fixture(fixture, expected_phrase)
+        with wave.open(str(fixture), "rb") as source:
+            rate = source.getframerate()
+            channels = source.getnchannels()
+            samples = np.frombuffer(source.readframes(source.getnframes()), dtype="<i2")
+        if not samples.size or not np.any(samples):
+            return Outcome(FAIL, LIVE, REASON_VIRTUAL_SIGNAL_MISSING)
+        recorder = Recorder(device=endpoints.input_index)
         recognizer = Recognizer(cast(Logger, logger))
         entry = tk.Entry(root, width=48)
         entry.pack(padx=16, pady=8)
-        prompt = tk.Label(
-            root,
-            text="Speak “YAT verification phrase” when recording starts (5 seconds).",
-        )
+        prompt = tk.Label(root, text="Playing a local synthetic test phrase.")
         prompt.pack(padx=16, pady=8)
         root.update()
         entry.focus_force()
@@ -1204,14 +1299,30 @@ def _live_end_to_end_worker(workspace: OwnedWorkspace) -> Outcome:  # noqa: C901
 
         root.after(20, drain_messages)
         root.after(750, controller.on_hotkey)
-        root.after(5750, controller.on_hotkey)
+
+        def play_fixture():
+            try:
+                sd.play(
+                    samples.reshape(-1, channels),
+                    samplerate=rate,
+                    device=endpoints.output_index,
+                    blocking=True,
+                )
+            except Exception:
+                completion.append(("playback-error", None))
+            finally:
+                if root.winfo_exists():
+                    root.after(100, controller.on_hotkey)
+
+        root.after(1100, play_fixture)
         root.after(45000, timeout)
         root.mainloop()
         outcome = (
             Outcome(FAIL, LIVE, REASON_CHECK_FAILED)
             if timed_out[0]
+            or completion[-1:] == [("playback-error", None)]
             or not _end_to_end_completed(
-                completion, controller, recorder, expected_text, entry
+                completion, controller, recorder, expected_text, entry, expected_phrase
             )
             else Outcome(PASS, LIVE)
         )
@@ -1240,7 +1351,39 @@ def _live_end_to_end_worker(workspace: OwnedWorkspace) -> Outcome:  # noqa: C901
     )
 
 
-def _end_to_end_completed(completion, controller, recorder, expected_text, entry):
+def _create_local_speech_fixture(path: Path, phrase: str) -> None:
+    """Use the installed Windows System.Speech voice; no fixture is downloaded."""
+    if os.name != "nt":
+        raise OSError("Windows local speech synthesis is required")
+    script = (
+        "Add-Type -AssemblyName System.Speech; "
+        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+        "$s.SetOutputToWaveFile($env:YAT_FIXTURE_PATH); "
+        "$s.Speak($env:YAT_FIXTURE_TEXT); $s.Dispose()"
+    )
+    subprocess.run(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            script,
+        ],
+        check=True,
+        timeout=20,
+        capture_output=True,
+        text=True,
+        env={
+            **os.environ,
+            "YAT_FIXTURE_PATH": str(path),
+            "YAT_FIXTURE_TEXT": phrase,
+        },
+    )
+
+
+def _end_to_end_completed(
+    completion, controller, recorder, expected_text, entry, expected_phrase
+):
     """Check recognition, insertion, idle state, and recorder cleanup."""
     return (
         completion[-1:] == [("idle", None)]
@@ -1248,7 +1391,7 @@ def _end_to_end_completed(completion, controller, recorder, expected_text, entry
         and recorder._stream is None
         and not recorder._backend_owned
         and bool(expected_text)
-        and entry.get() == expected_text[-1]
+        and " ".join(re.findall(r"[a-z]+", entry.get().casefold())) == expected_phrase
     )
 
 
@@ -1548,8 +1691,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument(
         "--confirm-microphone",
+        "--confirm-virtual-audio",
         action="store_true",
-        help="Opt in to recording five seconds of live microphone audio.",
+        dest="confirm_microphone",
+        help="Opt in to recording synthetic speech from the virtual audio cable.",
     )
     args = parser.parse_args(argv)
     probes = build_probes()
