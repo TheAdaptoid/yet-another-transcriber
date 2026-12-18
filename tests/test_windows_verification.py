@@ -1159,15 +1159,21 @@ def test_focused_window_requires_exact_entry_hwnd(monkeypatch):
             self.result = result
 
         def __call__(self, *args):
+            if callable(self.result):
+                return self.result(*args)
             return self.result
 
     class User32:
         GetFocus = Api(201)
+        GetAncestor = Api(None)
+
+        def __init__(self):
+            self.GetAncestor = Api(self._get_ancestor)
 
         @staticmethod
-        def GetAncestor(hwnd, flag):
+        def _get_ancestor(hwnd, flag):
             assert flag == 2
-            return {200: 100, 201: 100}[hwnd]
+            return {100: 100, 200: 100, 201: 100}[hwnd]
 
     monkeypatch.setattr(
         runner.ctypes,
