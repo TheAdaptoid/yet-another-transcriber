@@ -66,6 +66,22 @@ def ready_probes(**overrides):
     return probes
 
 
+def stub_handoff(monkeypatch, events=None):
+    """Replace the parent-owned window used by live job supervision."""
+    events = events if events is not None else []
+
+    class Window:
+        def destroy(self):
+            events.append("parent-window-destroy")
+
+    monkeypatch.setattr(runner, "_create_handoff_window", Window)
+    monkeypatch.setattr(
+        runner,
+        "_activate_owned_window",
+        lambda window: events.append("parent-activate") or True,
+    )
+
+
 def test_scenario_definition_rejects_unsafe_names_and_prerequisites():
     outcome = runner.Outcome(runner.PASS, runner.LIVE)
     with pytest.raises(ValueError):
@@ -364,8 +380,28 @@ def test_allow_child_foreground_targets_only_the_scenario_process(monkeypatch):
     assert calls == [4321]
 
 
+def test_live_report_distinguishes_parent_grant_from_child_activation():
+    result = runner.ScenarioResult(
+        "live-end-to-end",
+        runner.BLOCKED,
+        runner.NONE,
+        runner.REASON_FOREGROUND_DENIED,
+        foreground_parent="success",
+        foreground_grant="success",
+        foreground_child="failure",
+    )
+    report = runner.render_report([result], ready_probes())
+    entry = report["results"][0]
+    assert entry["foreground"] == {
+        "parent_activation": "success",
+        "child_grant": "success",
+        "child_activation": "failure",
+    }
+
+
 def test_live_child_uses_job_and_reports_completed_result(monkeypatch, tmp_path):  # noqa: C901
     events = []
+    stub_handoff(monkeypatch, events)
 
     class Child:
         exitcode = 0
@@ -390,7 +426,13 @@ def test_live_child_uses_job_and_reports_completed_result(monkeypatch, tmp_path)
 
     class Results:
         def get(self, timeout):
-            return (runner.PASS, runner.LIVE, runner.REASON_CLIPBOARD_RESIDUE)
+            return (
+                runner.PASS,
+                runner.LIVE,
+                runner.REASON_CLIPBOARD_RESIDUE,
+                True,
+                "success",
+            )
 
         def empty(self):
             return False
@@ -427,13 +469,25 @@ def test_live_child_uses_job_and_reports_completed_result(monkeypatch, tmp_path)
 
     monkeypatch.setattr(runner.multiprocessing, "get_context", lambda mode: Context())
     monkeypatch.setattr(runner, "_WindowsJob", Job)
-    monkeypatch.setattr(runner, "_allow_child_foreground", lambda pid: True)
+    monkeypatch.setattr(
+        runner,
+        "_allow_child_foreground",
+        lambda pid: events.append(("grant", pid)) or True,
+    )
     workspace = runner.OwnedWorkspace(tmp_path)
     result = runner._live_end_to_end(workspace)
     assert result == runner.Outcome(
-        runner.PASS, runner.LIVE, runner.REASON_CLIPBOARD_RESIDUE, True
+        runner.PASS,
+        runner.LIVE,
+        runner.REASON_CLIPBOARD_RESIDUE,
+        True,
+        "success",
+        "success",
+        "success",
     )
-    assert events[0] == "start"
+    assert events.index("start") < events.index(("assign", 123))
+    assert events.index("parent-activate") < events.index(("grant", 4321))
+    assert events.index(("grant", 4321)) < events.index("assigned")
     assert ("join", 60) in events
     assert "terminate" not in events
     workspace.cleanup()
@@ -443,6 +497,9 @@ def test_live_child_uses_job_and_reports_completed_result(monkeypatch, tmp_path)
 def test_live_child_failure_reason_survives_clipboard_residue_check(  # noqa: C901
     monkeypatch, tmp_path
 ):
+    stub_handoff(monkeypatch)
+    monkeypatch.setattr(runner, "_allow_child_foreground", lambda pid: False)
+
     class Child:
         exitcode = 0
         sentinel = 123
@@ -467,6 +524,7 @@ def test_live_child_failure_reason_survives_clipboard_residue_check(  # noqa: C9
                 runner.LIVE,
                 runner.REASON_VIRTUAL_SIGNAL_MISSING,
                 True,
+                "failure",
             )
 
         def close(self):
@@ -498,9 +556,13 @@ def test_live_child_failure_reason_survives_clipboard_residue_check(  # noqa: C9
     assert result.status == runner.FAIL
     assert result.reason == runner.REASON_VIRTUAL_SIGNAL_MISSING
     assert result.clipboard_residue
+    assert result.foreground_parent == "success"
+    assert result.foreground_grant == "failure"
+    assert result.foreground_child == "failure"
 
 
 def test_live_child_waits_for_parent_assignment_before_worker(monkeypatch, tmp_path):
+    stub_handoff(monkeypatch)
     started = []
 
     class Gate:
@@ -582,6 +644,7 @@ def test_windows_job_wait_empty_raises_on_query_error():
 def test_live_child_assignment_failure_never_releases_worker(  # noqa: C901
     monkeypatch, tmp_path
 ):
+    stub_handoff(monkeypatch)
     events = []
 
     class Child:
@@ -654,6 +717,7 @@ def test_claim_clipboard_allows_nonempty_clipboard_after_consent():
 
 
 def test_unterminated_live_child_preserves_owned_audio(monkeypatch, tmp_path):  # noqa: C901
+    stub_handoff(monkeypatch)
     workspace = runner.OwnedWorkspace(tmp_path)
     workspace.new_file(".wav")
 
@@ -711,6 +775,8 @@ def test_unterminated_live_child_preserves_owned_audio(monkeypatch, tmp_path):  
 def test_crashed_live_child_reports_possible_clipboard_residue(  # noqa: C901
     monkeypatch, tmp_path
 ):
+    stub_handoff(monkeypatch)
+
     class Child:
         exitcode = 1
         sentinel = 123
@@ -805,12 +871,19 @@ def test_report_is_machine_readable_and_privacy_safe(tmp_path):
     )
     report = runner.render_report(results, runner.preflight(ready_probes()))
     assert set(report) == {"schema", "prerequisites", "results"}
-    assert report["schema"] == 2
+    assert report["schema"] == 3
     assert set(report["prerequisites"]) == set(runner.STATIC_PREREQUISITES)
     assert all(isinstance(value, bool) for value in report["prerequisites"].values())
     assert len(report["results"]) == 1
     entry = report["results"][0]
-    assert set(entry) == {"name", "status", "mode", "reason", "clipboard_residue"}
+    assert set(entry) == {
+        "name",
+        "status",
+        "mode",
+        "reason",
+        "clipboard_residue",
+        "foreground",
+    }
     text = json.dumps(report)
     assert json.loads(text) == report
     assert "private clipboard contents leaked here" not in text

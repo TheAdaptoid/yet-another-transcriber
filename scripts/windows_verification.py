@@ -55,6 +55,7 @@ NONE = "none"
 
 STATUSES = frozenset({PASS, FAIL, BLOCKED})
 MODES = frozenset({LIVE, INJECTED, NONE})
+FOREGROUND_STATES = frozenset({"not_run", "success", "failure"})
 
 SCENARIO_NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 SUFFIX_PATTERN = re.compile(r"^\.[a-z0-9]{1,8}$")
@@ -193,6 +194,9 @@ class Outcome:
     mode: str
     reason: str = ""
     clipboard_residue: bool = False
+    foreground_parent: str = "not_run"
+    foreground_grant: str = "not_run"
+    foreground_child: str = "not_run"
 
 
 @dataclass(frozen=True)
@@ -204,6 +208,9 @@ class ScenarioResult:
     mode: str
     reason: str
     clipboard_residue: bool = False
+    foreground_parent: str = "not_run"
+    foreground_grant: str = "not_run"
+    foreground_child: str = "not_run"
 
 
 @dataclass(frozen=True)
@@ -389,19 +396,33 @@ def _run_scenario(
 
 def _validated_result(name: str, outcome: Outcome) -> ScenarioResult:
     """Reject outcomes that cannot be reported honestly."""
-    if isinstance(outcome, Outcome) and outcome.status == BLOCKED:
-        return ScenarioResult(name, BLOCKED, NONE, _known_reason(outcome.reason))
-    if (
-        isinstance(outcome, Outcome)
-        and outcome.status in STATUSES
-        and outcome.mode in (LIVE, INJECTED)
-    ):
+    if not isinstance(outcome, Outcome):
+        return ScenarioResult(name, FAIL, NONE, REASON_INVALID_RESULT)
+    foreground = tuple(
+        state if isinstance(state, str) and state in FOREGROUND_STATES else "not_run"
+        for state in (
+            outcome.foreground_parent,
+            outcome.foreground_grant,
+            outcome.foreground_child,
+        )
+    )
+    if outcome.status == BLOCKED:
+        return ScenarioResult(
+            name,
+            BLOCKED,
+            NONE,
+            _known_reason(outcome.reason),
+            outcome.clipboard_residue,
+            *foreground,
+        )
+    if outcome.status in STATUSES and outcome.mode in (LIVE, INJECTED):
         return ScenarioResult(
             name,
             outcome.status,
             outcome.mode,
             _known_reason(outcome.reason),
             outcome.clipboard_residue,
+            *foreground,
         )
     return ScenarioResult(name, FAIL, NONE, REASON_INVALID_RESULT)
 
@@ -411,7 +432,7 @@ def render_report(
 ) -> dict[str, object]:
     """Build the fixed-schema report from allowlisted fields only."""
     return {
-        "schema": 2,
+        "schema": 3,
         "prerequisites": {
             key: bool(prerequisites[key])
             for key in STATIC_PREREQUISITES
@@ -424,6 +445,11 @@ def render_report(
                 "mode": result.mode,
                 "reason": result.reason,
                 "clipboard_residue": result.clipboard_residue,
+                "foreground": {
+                    "parent_activation": result.foreground_parent,
+                    "child_grant": result.foreground_grant,
+                    "child_activation": result.foreground_child,
+                },
             }
             for result in results
         ],
@@ -1209,8 +1235,13 @@ def _activate_owned_window(root) -> bool:
     foreground_thread = (
         int(user32.GetWindowThreadProcessId(foreground, None)) if foreground else 0
     )
-    if not owner or not foreground_thread or foreground_thread == current_thread:
+    if not owner or not foreground_thread:
         return False
+    if foreground_thread == current_thread:
+        return (
+            bool(user32.SetForegroundWindow(owner))
+            and int(user32.GetForegroundWindow() or 0) == owner
+        )
     if not user32.AttachThreadInput(current_thread, foreground_thread, True):
         return False
     try:
@@ -1220,6 +1251,17 @@ def _activate_owned_window(root) -> bool:
         )
     finally:
         user32.AttachThreadInput(current_thread, foreground_thread, False)
+
+
+def _create_handoff_window():
+    """Create the owned parent window used to establish foreground authority."""
+    import tkinter as tk
+
+    root = tk.Tk()
+    root.title("YAT verification handoff")
+    tk.Label(root, text="Preparing owned test window").pack(padx=16, pady=8)
+    root.update()
+    return root
 
 
 def _live_owned_window_focus() -> Outcome:
@@ -1324,6 +1366,7 @@ def _live_end_to_end_worker(workspace: OwnedWorkspace) -> Outcome:  # noqa: C901
     messages: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
     timed_out = [False]
     stage_reason = [REASON_STAGE_FIXTURE]
+    foreground_child = "not_run"
 
     def show_state(state, shown=None):
         del shown
@@ -1389,7 +1432,14 @@ def _live_end_to_end_worker(workspace: OwnedWorkspace) -> Outcome:  # noqa: C901
         root.update()
         stage_reason[0] = REASON_STAGE_FOCUS
         if not _activate_owned_window(root):
-            return Outcome(BLOCKED, LIVE, REASON_FOREGROUND_DENIED)
+            foreground_child = "failure"
+            return Outcome(
+                BLOCKED,
+                LIVE,
+                REASON_FOREGROUND_DENIED,
+                foreground_child=foreground_child,
+            )
+        foreground_child = "success"
         owner = _owned_root_hwnd(root)
         entry.focus_set()
         root.update()
@@ -1486,6 +1536,7 @@ def _live_end_to_end_worker(workspace: OwnedWorkspace) -> Outcome:  # noqa: C901
         outcome,
         reason=REASON_CLIPBOARD_RESIDUE if outcome.status == PASS else outcome.reason,
         clipboard_residue=residue,
+        foreground_child=foreground_child,
     )
 
 
@@ -1708,7 +1759,13 @@ def _live_end_to_end_child(root: str, result_queue, assigned) -> None:
     try:
         result = _live_end_to_end_worker(OwnedWorkspace(Path(root)))
         result_queue.put(
-            (result.status, result.mode, result.reason, result.clipboard_residue)
+            (
+                result.status,
+                result.mode,
+                result.reason,
+                result.clipboard_residue,
+                result.foreground_child,
+            )
         )
     except BaseException:
         result_queue.put((FAIL, LIVE, REASON_CHECK_FAILED))
@@ -1727,15 +1784,37 @@ def _live_end_to_end(workspace: OwnedWorkspace) -> Outcome:  # noqa: C901
     started = False
     assigned_to_job = False
     job_stage = ["start"]
+    parent_activation = "not_run"
+    child_grant = "not_run"
+    parent_window = None
     try:
+        parent_window = _create_handoff_window()
         process.start()
         started = True
         job_stage[0] = "assign"
         job.assign(process.sentinel)
         assigned_to_job = True
         job_stage[0] = "release"
-        if process.pid is not None:
-            _allow_child_foreground(process.pid)
+        parent_activation = (
+            "success" if _activate_owned_window(parent_window) else "failure"
+        )
+        if parent_activation != "success":
+            job.terminate()
+            process.join(10)
+            if process.is_alive() or not job.wait_empty(10):
+                workspace.cleanup_safe = False
+                return Outcome(BLOCKED, LIVE, REASON_LIFECYCLE_UNSAFE)
+            return Outcome(
+                BLOCKED,
+                LIVE,
+                REASON_FOREGROUND_DENIED,
+                foreground_parent=parent_activation,
+            )
+        child_grant = (
+            "success"
+            if process.pid is not None and _allow_child_foreground(process.pid)
+            else "failure"
+        )
         assigned.set()
         job_stage[0] = "wait"
         process.join(60)
@@ -1761,18 +1840,33 @@ def _live_end_to_end(workspace: OwnedWorkspace) -> Outcome:  # noqa: C901
             result = results.get(timeout=1)
         except queue.Empty:
             return Outcome(FAIL, LIVE, REASON_STAGE_JOB_RESULT_MISSING, True)
-        if len(result) == 4:
+        if len(result) >= 5:
+            status, mode, reason, clipboard_residue, foreground_child = result[:5]
+        elif len(result) == 4:
             status, mode, reason, clipboard_residue = result
+            foreground_child = "not_run"
         else:
             status, mode, reason = result
             clipboard_residue = status == PASS
+            foreground_child = "not_run"
         if status == PASS:
-            return Outcome(status, mode, REASON_CLIPBOARD_RESIDUE, True)
+            return Outcome(
+                status,
+                mode,
+                REASON_CLIPBOARD_RESIDUE,
+                True,
+                parent_activation,
+                child_grant,
+                foreground_child,
+            )
         return Outcome(
             status,
             mode,
             _known_reason(reason) or REASON_STAGE_JOB,
             clipboard_residue=bool(clipboard_residue),
+            foreground_parent=parent_activation,
+            foreground_grant=child_grant,
+            foreground_child=foreground_child,
         )
     except Exception:
         if started and process.is_alive() and not assigned_to_job:
@@ -1798,11 +1892,23 @@ def _live_end_to_end(workspace: OwnedWorkspace) -> Outcome:  # noqa: C901
             "wait": REASON_STAGE_JOB_WAIT,
             "result": REASON_STAGE_JOB_RESULT,
         }.get(job_stage[0], REASON_STAGE_JOB_PARENT)
-        return Outcome(FAIL, LIVE, reason, True)
+        return Outcome(
+            FAIL,
+            LIVE,
+            reason,
+            True,
+            parent_activation,
+            child_grant,
+        )
     finally:
         job.close()
         if started:
             process.close()
+        if parent_window is not None:
+            try:
+                parent_window.destroy()
+            except Exception:
+                pass
         results.close()
 
 
